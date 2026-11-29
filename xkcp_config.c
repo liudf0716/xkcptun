@@ -232,10 +232,24 @@ static void parse_tunnel_table(toml_table_t *tab, struct xkcp_param *param)
 	parse_string_opt(tab, "proto", "protocol", &param->proto);
 	parse_string_opt(tab, "proxy_type", "proxytype", &param->proxy_type);
 
-	/* UDP only supports fixed-target port forwarding */
-	if (param->proto && !strcasecmp(param->proto, "udp")) {
-		if (param->proxy_type && strcasecmp(param->proxy_type, "forward") != 0) {
-			debug(LOG_WARNING, "[%s] UDP only supports 'forward' proxy mode; correcting proxy_type from [%s] to 'forward'",
+	/* UDP supports 'forward' (fixed target) and 'redir' (xdns-bpf dynamic target).
+	 * 'both' / 'tcp+udp' / 'all' spawns both TCP and UDP on the same local_port. */
+	if (param->proto &&
+	    (!strcasecmp(param->proto, "both") ||
+	     !strcasecmp(param->proto, "tcp+udp") ||
+	     !strcasecmp(param->proto, "all"))) {
+		if (!param->proxy_type) {
+			param->proxy_type = strdup(param->target_port > 0 ? "forward" : "redir");
+		}
+		if (!strcasecmp(param->proxy_type, "redir") ||
+		    !strcasecmp(param->proxy_type, "transparent")) {
+			param->dynamic_target = 1;
+		}
+	} else if (param->proto && !strcasecmp(param->proto, "udp")) {
+		if (param->proxy_type && !strcasecmp(param->proxy_type, "redir")) {
+			param->dynamic_target = 1;
+		} else if (param->proxy_type && strcasecmp(param->proxy_type, "forward") != 0) {
+			debug(LOG_WARNING, "[%s] UDP only supports 'forward' or 'redir' proxy mode; correcting proxy_type from [%s] to 'forward'",
 			      param->name ? param->name : "tunnel", param->proxy_type);
 			free(param->proxy_type);
 			param->proxy_type = strdup("forward");

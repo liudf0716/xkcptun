@@ -188,6 +188,96 @@ static void client_task_list_free(struct xkcp_tunnel *tunnel)
 	}
 }
 
+static int create_tunnel_instance(struct event_base *base, struct xkcp_manager *mgr,
+				  struct xkcp_param *p, int is_udp, const char *name_suffix)
+{
+	struct xkcp_tunnel *tunnel = calloc(1, sizeof(struct xkcp_tunnel));
+	if (!tunnel) {
+		debug(LOG_ERR, "Failed to allocate memory for tunnel");
+		return -1;
+	}
+
+	snprintf(tunnel->name, sizeof(tunnel->name), "%s%s",
+		 p->name ? p->name : "default", name_suffix ? name_suffix : "");
+	tunnel->param = *p;
+	tunnel->param.proto = is_udp ? strdup("udp") : strdup("tcp");
+	tunnel->base = base;
+	tunnel->mgr = mgr;
+	tunnel->udp_local_fd = -1;
+	iqueue_init(&tunnel->client_task_list);
+
+	/* Resolve remote server address */
+	struct hostent *server = gethostbyname(p->remote_addr);
+	if (!server) {
+		debug(LOG_ERR, "[%s] gethostbyname [%s] failed", tunnel->name, p->remote_addr);
+		free(tunnel->param.proto);
+		free(tunnel);
+		return -1;
+	}
+
+	int xkcp_fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (xkcp_fd < 0) {
+		debug(LOG_ERR, "[%s] create udp socket failed: %s", tunnel->name, strerror(errno));
+		free(tunnel->param.proto);
+		free(tunnel);
+		return -1;
+	}
+
+	evutil_make_socket_nonblocking(xkcp_fd);
+	xkcp_apply_sockbuf_param(xkcp_fd, p);
+	tunnel->xkcp_fd = xkcp_fd;
+
+	if (p->fec) {
+		int cap = p->mtu > 0 ? p->mtu : 1350;
+		if (is_udp && cap < 4096)
+			cap = 4096;
+		tunnel->client_fec = fec_conn_new(p->data_shard, p->parity_shard, cap);
+		if (!tunnel->client_fec)
+			debug(LOG_ERR, "[%s] fec_conn_new failed, running without FEC", tunnel->name);
+	}
+
+	tunnel->client_proxy_param.base = base;
+	tunnel->client_proxy_param.xkcpfd = xkcp_fd;
+	tunnel->client_proxy_param.sockaddr.sin_family = AF_INET;
+	tunnel->client_proxy_param.sockaddr.sin_port = htons(p->remote_port);
+	memcpy((char *)&tunnel->client_proxy_param.sockaddr.sin_addr.s_addr,
+	       (char *)server->h_addr, server->h_length);
+	tunnel->client_proxy_param.addr_len = sizeof(tunnel->client_proxy_param.sockaddr);
+	tunnel->client_proxy_param.fec = tunnel->client_fec;
+	tunnel->client_proxy_param.tunnel = tunnel;
+
+	if (is_udp) {
+		if (init_udp_proxy(tunnel) != 0) {
+			close(xkcp_fd);
+			if (tunnel->client_fec) fec_conn_free(tunnel->client_fec);
+			free(tunnel->param.proto);
+			free(tunnel);
+			return -1;
+		}
+	} else {
+		tunnel->listener = set_tcp_proxy_listener(base, tunnel);
+		if (!tunnel->listener) {
+			close(xkcp_fd);
+			if (tunnel->client_fec) fec_conn_free(tunnel->client_fec);
+			free(tunnel->param.proto);
+			free(tunnel);
+			return -1;
+		}
+	}
+
+	event_assign(&tunnel->timer_event, base, -1, EV_PERSIST, timer_event_cb, tunnel);
+	set_timer_interval_ms(&tunnel->timer_event, p->interval);
+
+	tunnel->xkcp_event = event_new(base, xkcp_fd, EV_READ|EV_PERSIST, xkcp_rcv_cb, tunnel);
+	if (tunnel->xkcp_event)
+		event_add(tunnel->xkcp_event, NULL);
+
+	iqueue_add_tail(&tunnel->node, &mgr->tunnel_list);
+	mgr->num_tunnels++;
+	return 0;
+}
+
+
 int client_main_loop(void)
 {
 	struct event_base *base = NULL;
@@ -213,84 +303,17 @@ int client_main_loop(void)
 
 	for (int i = 0; i < num_tunnels; i++) {
 		struct xkcp_param *p = &params[i];
-		struct xkcp_tunnel *tunnel = calloc(1, sizeof(struct xkcp_tunnel));
-		if (!tunnel) {
-			debug(LOG_ERR, "Failed to allocate memory for tunnel");
-			continue;
-		}
-
-		snprintf(tunnel->name, sizeof(tunnel->name), "%s", p->name ? p->name : "default");
-		tunnel->param = *p;
-		tunnel->base = base;
-		tunnel->mgr = &mgr;
-		tunnel->udp_local_fd = -1;
-		iqueue_init(&tunnel->client_task_list);
-
-		/* Resolve remote server address */
-		struct hostent *server = gethostbyname(p->remote_addr);
-		if (!server) {
-			debug(LOG_ERR, "[%s] gethostbyname [%s] failed", tunnel->name, p->remote_addr);
-			free(tunnel);
-			continue;
-		}
-
-		int xkcp_fd = socket(AF_INET, SOCK_DGRAM, 0);
-		if (xkcp_fd < 0) {
-			debug(LOG_ERR, "[%s] create udp socket failed: %s", tunnel->name, strerror(errno));
-			free(tunnel);
-			continue;
-		}
-
-		evutil_make_socket_nonblocking(xkcp_fd);
-		xkcp_apply_sockbuf_param(xkcp_fd, p);
-		tunnel->xkcp_fd = xkcp_fd;
-
-		int is_udp = (p->proto && strcmp(p->proto, "udp") == 0);
-		if (p->fec) {
-			int cap = p->mtu > 0 ? p->mtu : 1350;
-			if (is_udp && cap < 4096)
-				cap = 4096;
-			tunnel->client_fec = fec_conn_new(p->data_shard, p->parity_shard, cap);
-			if (!tunnel->client_fec)
-				debug(LOG_ERR, "[%s] fec_conn_new failed, running without FEC", tunnel->name);
-		}
-
-		tunnel->client_proxy_param.base = base;
-		tunnel->client_proxy_param.xkcpfd = xkcp_fd;
-		tunnel->client_proxy_param.sockaddr.sin_family = AF_INET;
-		tunnel->client_proxy_param.sockaddr.sin_port = htons(p->remote_port);
-		memcpy((char *)&tunnel->client_proxy_param.sockaddr.sin_addr.s_addr,
-		       (char *)server->h_addr, server->h_length);
-		tunnel->client_proxy_param.addr_len = sizeof(tunnel->client_proxy_param.sockaddr);
-		tunnel->client_proxy_param.fec = tunnel->client_fec;
-		tunnel->client_proxy_param.tunnel = tunnel;
-
-		if (is_udp) {
-			if (init_udp_proxy(tunnel) != 0) {
-				close(xkcp_fd);
-				if (tunnel->client_fec) fec_conn_free(tunnel->client_fec);
-				free(tunnel);
-				continue;
-			}
+		int is_both = (p->proto &&
+			       (!strcasecmp(p->proto, "both") ||
+				!strcasecmp(p->proto, "tcp+udp") ||
+				!strcasecmp(p->proto, "all")));
+		if (is_both) {
+			create_tunnel_instance(base, &mgr, p, 0, "");
+			create_tunnel_instance(base, &mgr, p, 1, "_udp");
 		} else {
-			tunnel->listener = set_tcp_proxy_listener(base, tunnel);
-			if (!tunnel->listener) {
-				close(xkcp_fd);
-				if (tunnel->client_fec) fec_conn_free(tunnel->client_fec);
-				free(tunnel);
-				continue;
-			}
+			int is_udp = (p->proto && strcasecmp(p->proto, "udp") == 0);
+			create_tunnel_instance(base, &mgr, p, is_udp, "");
 		}
-
-		event_assign(&tunnel->timer_event, base, -1, EV_PERSIST, timer_event_cb, tunnel);
-		set_timer_interval_ms(&tunnel->timer_event, p->interval);
-
-		tunnel->xkcp_event = event_new(base, xkcp_fd, EV_READ|EV_PERSIST, xkcp_rcv_cb, tunnel);
-		if (tunnel->xkcp_event)
-			event_add(tunnel->xkcp_event, NULL);
-
-		iqueue_add_tail(&tunnel->node, &mgr.tunnel_list);
-		mgr.num_tunnels++;
 	}
 
 	if (mgr.num_tunnels == 0) {
@@ -347,6 +370,7 @@ int client_main_loop(void)
 	debug(LOG_INFO, "xkcptun client stopped cleanly");
 	return 0;
 }
+
 
 int main(int argc, char **argv)
 {

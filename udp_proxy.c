@@ -7,6 +7,10 @@
 #include <syslog.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
+#ifdef __linux__
+#include <linux/bpf.h>
+#include <sys/syscall.h>
+#endif
 
 #include <event2/event.h>
 #include <event2/util.h>
@@ -16,6 +20,53 @@
 #include "debug.h"
 
 static uint32_t g_client_session_seq = 1;
+
+#ifdef __linux__
+struct xkcp_bpf_udp_nat_val {
+	uint32_t client_ip;
+	uint32_t orig_dst_ip;
+	uint16_t client_port;
+	uint16_t orig_dst_port;
+	uint16_t mapped_sport;
+	uint16_t pad;
+	uint64_t timestamp;
+};
+
+static int xkcp_lookup_xdns_udp_session(struct in_addr client_ip, uint16_t mapped_sport, struct sockaddr_in *orig_dst)
+{
+	static int bpf_map_fd = -1;
+	if (bpf_map_fd < 0) {
+		union bpf_attr attr;
+		memset(&attr, 0, sizeof(attr));
+		attr.pathname = (uint64_t)(uintptr_t)"/sys/fs/bpf/xdns_udp_rev_map";
+		bpf_map_fd = syscall(__NR_bpf, BPF_OBJ_GET, &attr, sizeof(attr));
+		if (bpf_map_fd < 0) {
+			attr.pathname = (uint64_t)(uintptr_t)"/sys/fs/bpf/tc/globals/xdns_udp_rev_map";
+			bpf_map_fd = syscall(__NR_bpf, BPF_OBJ_GET, &attr, sizeof(attr));
+		}
+	}
+	if (bpf_map_fd < 0)
+		return -1;
+
+	struct xkcp_bpf_udp_nat_val val;
+	union bpf_attr lookup_attr;
+	memset(&lookup_attr, 0, sizeof(lookup_attr));
+	lookup_attr.map_fd = bpf_map_fd;
+	lookup_attr.key = (uint64_t)(uintptr_t)&mapped_sport;
+	lookup_attr.value = (uint64_t)(uintptr_t)&val;
+
+	if (syscall(__NR_bpf, BPF_MAP_LOOKUP_ELEM, &lookup_attr, sizeof(lookup_attr)) == 0) {
+		if (val.client_ip != client_ip.s_addr)
+			return -1;
+		memset(orig_dst, 0, sizeof(*orig_dst));
+		orig_dst->sin_family = AF_INET;
+		orig_dst->sin_addr.s_addr = val.orig_dst_ip;
+		orig_dst->sin_port = val.orig_dst_port;
+		return 0;
+	}
+	return -1;
+}
+#endif
 
 static struct udp_client_session *find_client_session_by_sa(struct xkcp_tunnel *tunnel,
 							    const struct sockaddr_in *sa)
@@ -60,10 +111,31 @@ static void udp_proxy_read_cb(evutil_socket_t fd, short what, void *arg)
 		if (nrecv <= 0)
 			break;
 
+		char dyn_host[INET_ADDRSTRLEN];
 		const char *target_host = tunnel->param.target_addr ? tunnel->param.target_addr : "127.0.0.1";
 		uint16_t target_port = tunnel->param.target_port > 0 ? (uint16_t)tunnel->param.target_port : 53;
 
+		if (tunnel->param.proxy_type && strcasecmp(tunnel->param.proxy_type, "redir") == 0) {
+#ifdef __linux__
+			struct sockaddr_in orig_dst;
+			if (xkcp_lookup_xdns_udp_session(client_sa.sin_addr, client_sa.sin_port, &orig_dst) == 0) {
+				inet_ntop(AF_INET, &orig_dst.sin_addr, dyn_host, sizeof(dyn_host));
+				target_host = dyn_host;
+				target_port = ntohs(orig_dst.sin_port);
+			} else {
+				continue;
+			}
+#else
+			continue;
+#endif
+		}
+
 		struct udp_client_session *session = find_client_session_by_sa(tunnel, &client_sa);
+		if (session && (session->target_port != target_port || strcmp(session->target_host, target_host) != 0)) {
+			iqueue_del(&session->node);
+			free(session);
+			session = NULL;
+		}
 		if (!session) {
 			session = calloc(1, sizeof(*session));
 			if (!session) continue;
