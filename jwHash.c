@@ -263,6 +263,71 @@ HASHRESULT add_dbl_by_str( jwHashTable *table, char *key, double value )
 	return HASHOK;
 }
 
+static inline void hash_bucket_lock(jwHashTable *table, size_t hash)
+{
+#ifdef HASHTHREADED
+	// lock this bucket against changes
+	while (__sync_lock_test_and_set(&table->locks[hash], 1)) {
+		printf(".");
+		// Do nothing. This GCC builtin instruction
+		// ensures memory barrier.
+	}
+#else
+	(void)table;
+	(void)hash;
+#endif
+}
+
+static inline void hash_bucket_unlock(jwHashTable *table, size_t hash)
+{
+#ifdef HASHTHREADED
+	__sync_synchronize(); // memory barrier
+	table->locks[hash] = 0;
+#else
+	(void)table;
+	(void)hash;
+#endif
+}
+
+static HASHRESULT add_int_by_str_locked(jwHashTable *table, size_t hash,
+					char *key, long int value)
+{
+	// check entry
+	jwHashEntry *entry = table->bucket[hash];
+
+	// already an entry
+	HASH_DEBUG("entry: %x\n", entry);
+	while (entry != 0) {
+		HASH_DEBUG("checking entry: %x\n", entry);
+		if (0 == strcmp(entry->key.strValue, key)) {
+			if (value == entry->value.intValue)
+				return HASHALREADYADDED;
+			entry->value.intValue = value;
+			return HASHREPLACEDVALUE;
+		}
+		// move to next entry
+		entry = entry->next;
+	}
+
+	// create a new entry and add at head of bucket
+	HASH_DEBUG("creating new entry\n");
+	entry = (jwHashEntry *)malloc(sizeof(jwHashEntry));
+	if (!entry)
+		return HASHOOM;
+	HASH_DEBUG("new entry: %x\n", entry);
+	entry->key.strValue = copystring(key);
+	if (!entry->key.strValue) {
+		free(entry);
+		return HASHOOM;
+	}
+	entry->valtag = HASHNUMERIC;
+	entry->value.intValue = value;
+	entry->next = table->bucket[hash];
+	table->bucket[hash] = entry;
+	HASH_DEBUG("added entry\n");
+	return HASHOK;
+}
+
 HASHRESULT add_int_by_str( jwHashTable *table, char *key, long int value )
 {
 	if (!table || !table->bucket || table->buckets == 0 || !key)
@@ -273,75 +338,10 @@ HASHRESULT add_int_by_str( jwHashTable *table, char *key, long int value )
 	hash %= table->buckets;
 	HASH_DEBUG("adding %s -> %d hash: %ld\n",key,value,hash);
 
-#ifdef HASHTHREADED
-	// lock this bucket against changes
-	while (__sync_lock_test_and_set(&table->locks[hash], 1)) {
-		printf(".");
-		// Do nothing. This GCC builtin instruction
-		// ensures memory barrier.
-	  }
-#endif
-
-	// check entry
-	jwHashEntry *entry = table->bucket[hash];
-	
-	// already an entry
-	HASH_DEBUG("entry: %x\n",entry);
-	while(entry!=0)
-	{
-		HASH_DEBUG("checking entry: %x\n",entry);
-		// check for already indexed
-		if(0==strcmp(entry->key.strValue,key) && value==entry->value.intValue) {
-#ifdef HASHTHREADED
-			__sync_synchronize();
-			table->locks[hash] = 0;
-#endif
-			return HASHALREADYADDED;
-		}
-		// check for replacing entry
-		if(0==strcmp(entry->key.strValue,key) && value!=entry->value.intValue)
-		{
-			entry->value.intValue = value;
-#ifdef HASHTHREADED
-			__sync_synchronize();
-			table->locks[hash] = 0;
-#endif
-			return HASHREPLACEDVALUE;
-		}
-		// move to next entry
-		entry = entry->next;
-	}
-	
-	// create a new entry and add at head of bucket
-	HASH_DEBUG("creating new entry\n");
-	entry = (jwHashEntry *)malloc(sizeof(jwHashEntry));
-	if (!entry) {
-#ifdef HASHTHREADED
-		__sync_synchronize();
-		table->locks[hash] = 0;
-#endif
-		return HASHOOM;
-	}
-	HASH_DEBUG("new entry: %x\n",entry);
-	entry->key.strValue = copystring(key);
-	if (!entry->key.strValue) {
-		free(entry);
-#ifdef HASHTHREADED
-		__sync_synchronize();
-		table->locks[hash] = 0;
-#endif
-		return HASHOOM;
-	}
-	entry->valtag = HASHNUMERIC;
-	entry->value.intValue = value;
-	entry->next = table->bucket[hash];
-	table->bucket[hash] = entry;
-	HASH_DEBUG("added entry\n");
-#ifdef HASHTHREADED
-	__sync_synchronize(); // memory barrier
-	table->locks[hash] = 0;
-#endif
-	return HASHOK;
+	hash_bucket_lock(table, hash);
+	HASHRESULT res = add_int_by_str_locked(table, hash, key, value);
+	hash_bucket_unlock(table, hash);
+	return res;
 }
 
 

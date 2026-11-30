@@ -381,109 +381,149 @@ static struct xkcp_task *create_new_server_session(struct xkcp_tunnel *tunnel, c
 	return task;
 }
 
-static void server_handle_packet(struct xkcp_tunnel *tunnel, const int xkcpfd,
-				 struct event_base *base, char *buf, int nrecv,
-				 struct sockaddr_in *from, int from_len)
+static int server_max_preauth_pkt(const struct xkcp_tunnel *tunnel)
 {
-	if (nrecv >= (int)sizeof(struct xkcp_udp_req_hdr) &&
-	    (uint8_t)buf[0] == XKCP_UDP_MAGIC_0 &&
-	    (uint8_t)buf[1] == XKCP_UDP_MAGIC_1 &&
-	    ((uint8_t)buf[2] == XKCP_UDP_VER_V2 ||
-	     ((uint8_t)buf[2] == XKCP_UDP_VER && tunnel->param.allow_legacy_udp)) &&
-	    (uint8_t)buf[3] == XKCP_UDP_CMD_REQ) {
-		udp_server_handle_packet(tunnel, xkcpfd, base, buf, nrecv, from, from_len);
-		return;
+	return (tunnel->param.mtu > 1500) ? (tunnel->param.mtu + 64) : 2048;
+}
+
+static iqueue_head *server_get_or_create_peer_list(struct xkcp_tunnel *tunnel,
+						   const struct sockaddr_in *from)
+{
+	char ipstr[32];
+	snprintf(ipstr, sizeof(ipstr), "%u:%u",
+		 ntohl(from->sin_addr.s_addr), ntohs(from->sin_port));
+
+	iqueue_head *task_list = NULL;
+	if (get_ptr_by_str(tunnel->server_xkcp_hash, ipstr, (void **)&task_list) == HASHOK &&
+	    task_list)
+		return task_list;
+
+	if (tunnel->server_xkcp_peers >= XKCP_SERVER_MAX_PEERS) {
+		clean_useless_client(tunnel);
+		if (tunnel->server_xkcp_peers >= XKCP_SERVER_MAX_PEERS) {
+			evict_oldest_unauth_session(tunnel);
+			clean_useless_client(tunnel);
+		}
+		if (tunnel->server_xkcp_peers >= XKCP_SERVER_MAX_PEERS)
+			return NULL;
 	}
 
-	if (nrecv < 24) return;
-	IUINT32 conv = ikcp_getconv(buf);
-	if (conv == 0) return;
+	task_list = malloc(sizeof(iqueue_head));
+	if (!task_list)
+		return NULL;
+	iqueue_init(task_list);
+	if (add_ptr_by_str(tunnel->server_xkcp_hash, ipstr, task_list) != HASHOK) {
+		free(task_list);
+		return NULL;
+	}
+	tunnel->server_xkcp_peers++;
+	return task_list;
+}
 
+static struct xkcp_task *server_accept_new_session(struct xkcp_tunnel *tunnel,
+						   const int xkcpfd,
+						   struct event_base *base,
+						   const char *buf, int nrecv,
+						   struct sockaddr_in *from,
+						   int from_len, IUINT32 conv)
+{
 	uint8_t cmd = (uint8_t)buf[4];
 	IUINT32 sn = 0;
 	ikcp_decode32u(buf + 12, &sn);
 
+	/* Only create new session for initial data push packet */
+	if (cmd != IKCP_CMD_PUSH || sn != 0)
+		return NULL;
+	if (nrecv > server_max_preauth_pkt(tunnel))
+		return NULL;
+
+	while (tunnel->server_unauth_count >= XKCP_SERVER_MAX_UNAUTH_SESSIONS ||
+	       tunnel->server_session_count >= XKCP_SERVER_MAX_SESSIONS) {
+		if (!evict_oldest_unauth_session(tunnel))
+			break;
+	}
+	if (tunnel->server_session_count >= XKCP_SERVER_MAX_SESSIONS)
+		return NULL;
+
+	iqueue_head *task_list = server_get_or_create_peer_list(tunnel, from);
+	if (!task_list)
+		return NULL;
+
+	return create_new_server_session(tunnel, xkcpfd, base, from, from_len, conv, task_list);
+}
+
+static int server_preauth_head_invalid(const struct xkcp_tunnel *tunnel, ikcpcb *kcp)
+{
+	if (tunnel->param.allow_legacy_unauth)
+		return 0;
+
+	IUINT32 head_frg = 0, head_len = 0;
+	return ikcp_rcv_head_info(kcp, &head_frg, &head_len) == 0 &&
+	       (head_frg > 0 || head_len > XKCP_MAX_HDR_LEN);
+}
+
+static int server_preauth_queue_exceeded(const struct xkcp_tunnel *tunnel, ikcpcb *kcp)
+{
+	int max_qbytes = tunnel->param.allow_legacy_unauth ? 4096 : XKCP_MAX_HDR_LEN;
+	return ikcp_rcvbuf_count(kcp) > 2 ||
+	       ikcp_rcv_queued_bytes(kcp) > max_qbytes;
+}
+
+static void server_handle_preauth_kcp(struct xkcp_tunnel *tunnel,
+				      struct xkcp_task *task, IUINT32 conv,
+				      const char *buf, int nrecv)
+{
+	if (nrecv > server_max_preauth_pkt(tunnel))
+		return;
+	if (ikcp_input(task->kcp, buf, nrecv) < 0) {
+		debug(LOG_INFO, "[%s] conv [%u] ikcp_input failed", tunnel->name, conv);
+		return;
+	}
+	if (server_preauth_head_invalid(tunnel, task->kcp)) {
+		xkcp_forward_close_session(task);
+		return;
+	}
+	if (!xkcp_forward_data(task))
+		return;
+	if (!task->handshake_done && server_preauth_queue_exceeded(tunnel, task->kcp))
+		xkcp_forward_close_session(task);
+}
+
+static void server_handle_packet(struct xkcp_tunnel *tunnel, const int xkcpfd,
+				 struct event_base *base, char *buf, int nrecv,
+				 struct sockaddr_in *from, int from_len)
+{
+	if (xkcp_udp_is_req_pkt(buf, nrecv, tunnel->param.allow_legacy_udp)) {
+		udp_server_handle_packet(tunnel, xkcpfd, base, buf, nrecv, from, from_len);
+		return;
+	}
+
+	if (nrecv < 24)
+		return;
+	IUINT32 conv = ikcp_getconv(buf);
+	if (conv == 0)
+		return;
+
 	struct xkcp_task *task = xkcp_find_task(conv, from, tunnel);
 	if (!task) {
-		/* Only create new session for initial data push packet */
-		if (cmd != IKCP_CMD_PUSH || sn != 0)
+		task = server_accept_new_session(tunnel, xkcpfd, base, buf, nrecv,
+						 from, from_len, conv);
+		if (!task)
 			return;
-
-		int max_pre = (tunnel->param.mtu > 1500) ? (tunnel->param.mtu + 64) : 2048;
-		if (nrecv > max_pre)
-			return;
-
-		while (tunnel->server_unauth_count >= XKCP_SERVER_MAX_UNAUTH_SESSIONS ||
-		       tunnel->server_session_count >= XKCP_SERVER_MAX_SESSIONS) {
-			if (!evict_oldest_unauth_session(tunnel))
-				break;
-		}
-		if (tunnel->server_session_count >= XKCP_SERVER_MAX_SESSIONS)
-			return;
-
-		char ipstr[32];
-		snprintf(ipstr, sizeof(ipstr), "%u:%u",
-			 ntohl(from->sin_addr.s_addr), ntohs(from->sin_port));
-
-		iqueue_head *task_list = NULL;
-		if (get_ptr_by_str(tunnel->server_xkcp_hash, ipstr, (void **)&task_list) != HASHOK || !task_list) {
-			if (tunnel->server_xkcp_peers >= XKCP_SERVER_MAX_PEERS) {
-				clean_useless_client(tunnel);
-				if (tunnel->server_xkcp_peers >= XKCP_SERVER_MAX_PEERS) {
-					evict_oldest_unauth_session(tunnel);
-					clean_useless_client(tunnel);
-				}
-				if (tunnel->server_xkcp_peers >= XKCP_SERVER_MAX_PEERS)
-					return;
-			}
-			task_list = malloc(sizeof(iqueue_head));
-			if (!task_list)
-				return;
-			iqueue_init(task_list);
-			if (add_ptr_by_str(tunnel->server_xkcp_hash, ipstr, task_list) != HASHOK) {
-				free(task_list);
-				return;
-			}
-			tunnel->server_xkcp_peers++;
-		}
-		task = create_new_server_session(tunnel, xkcpfd, base, from, from_len, conv, task_list);
-		if (!task) return;
 	}
 
-	if (task->kcp) {
-		if (!task->handshake_done) {
-			int max_pre = (tunnel->param.mtu > 1500) ? (tunnel->param.mtu + 64) : 2048;
-			if (nrecv > max_pre)
-				return;
-			if (ikcp_input(task->kcp, buf, nrecv) < 0) {
-				debug(LOG_INFO, "[%s] conv [%u] ikcp_input failed", tunnel->name, conv);
-				return;
-			}
-			if (!tunnel->param.allow_legacy_unauth) {
-				IUINT32 head_frg = 0, head_len = 0;
-				if (ikcp_rcv_head_info(task->kcp, &head_frg, &head_len) == 0 &&
-				    (head_frg > 0 || head_len > XKCP_MAX_HDR_LEN)) {
-					xkcp_forward_close_session(task);
-					return;
-				}
-			}
-			if (!xkcp_forward_data(task))
-				return;
-			if (!task->handshake_done) {
-				int max_qbytes = tunnel->param.allow_legacy_unauth ? 4096 : XKCP_MAX_HDR_LEN;
-				if (ikcp_rcvbuf_count(task->kcp) > 2 ||
-				    ikcp_rcv_queued_bytes(task->kcp) > max_qbytes) {
-					xkcp_forward_close_session(task);
-					return;
-				}
-			}
-		} else {
-			task->last_recv = iclock();
-			if (ikcp_input(task->kcp, buf, nrecv) < 0)
-				debug(LOG_INFO, "[%s] conv [%u] ikcp_input failed", tunnel->name, conv);
-			xkcp_forward_data(task);
-		}
+	if (!task->kcp)
+		return;
+
+	if (!task->handshake_done) {
+		server_handle_preauth_kcp(tunnel, task, conv, buf, nrecv);
+		return;
 	}
+
+	task->last_recv = iclock();
+	if (ikcp_input(task->kcp, buf, nrecv) < 0)
+		debug(LOG_INFO, "[%s] conv [%u] ikcp_input failed", tunnel->name, conv);
+	xkcp_forward_data(task);
 }
 
 struct fec_rx_ctx {

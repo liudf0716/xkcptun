@@ -515,6 +515,53 @@ void xkcp_replay_cache_reset(struct xkcp_replay_cache *rc)
 		memset(rc, 0, sizeof(*rc));
 }
 
+static int replay_bucket_find_slot(const struct xkcp_replay_bucket *b,
+				   uint8_t kind, uint32_t id, uint32_t ts,
+				   const uint8_t token[XKCP_AUTH_TOKEN_LEN],
+				   uint16_t *slot_out)
+{
+	uint16_t idx = replay_slot_hash(kind, id, ts, token);
+	size_t probes;
+
+	for (probes = 0; probes < XKCP_REPLAY_HASH_SLOTS; probes++) {
+		const struct xkcp_replay_slot *s = &b->slots[idx];
+		if (!s->used) {
+			*slot_out = idx;
+			return 0;
+		}
+		if (s->kind == kind && s->id == id && s->ts == ts &&
+		    memcmp(s->token, token, XKCP_AUTH_TOKEN_LEN) == 0)
+			return -1; /* Replay */
+		idx = (uint16_t)((idx + 1) & XKCP_REPLAY_HASH_MASK);
+	}
+	*slot_out = idx;
+	return 0;
+}
+
+static void replay_bucket_evict_oldest(struct xkcp_replay_bucket *b)
+{
+	/* Evict FIFO-oldest entry using backward-shift deletion */
+	uint16_t hole = b->ring[b->ring_head];
+	uint16_t cur = (uint16_t)((hole + 1) & XKCP_REPLAY_HASH_MASK);
+
+	b->ring_head = (uint16_t)((b->ring_head + 1) % XKCP_REPLAY_BUCKET_CAP);
+	while (b->slots[cur].used) {
+		uint16_t home = replay_slot_hash(b->slots[cur].kind,
+						 b->slots[cur].id,
+						 b->slots[cur].ts,
+						 b->slots[cur].token);
+		if (((uint16_t)(cur - home) & XKCP_REPLAY_HASH_MASK) >=
+		    ((uint16_t)(cur - hole) & XKCP_REPLAY_HASH_MASK)) {
+			b->slots[hole] = b->slots[cur];
+			b->ring[b->slots[hole].ring_pos] = hole;
+			hole = cur;
+		}
+		cur = (uint16_t)((cur + 1) & XKCP_REPLAY_HASH_MASK);
+	}
+	b->slots[hole].used = 0;
+	b->count--;
+}
+
 int xkcp_replay_cache_check(struct xkcp_replay_cache *rc,
 			    uint8_t kind, uint32_t id, uint32_t ts,
 			    const uint8_t token[XKCP_AUTH_TOKEN_LEN],
@@ -522,8 +569,7 @@ int xkcp_replay_cache_check(struct xkcp_replay_cache *rc,
 {
 	uint32_t epoch, bidx;
 	struct xkcp_replay_bucket *b;
-	uint16_t idx, rpos;
-	size_t probes;
+	uint16_t idx = 0, rpos;
 
 	if (!rc || !token)
 		return -1;
@@ -540,39 +586,11 @@ int xkcp_replay_cache_check(struct xkcp_replay_cache *rc,
 		b->epoch = epoch;
 	}
 
-	idx = replay_slot_hash(kind, id, ts, token);
-	for (probes = 0; probes < XKCP_REPLAY_HASH_SLOTS; probes++) {
-		struct xkcp_replay_slot *s = &b->slots[idx];
-		if (!s->used)
-			break;
-		if (s->kind == kind && s->id == id && s->ts == ts &&
-		    memcmp(s->token, token, XKCP_AUTH_TOKEN_LEN) == 0)
-			return -1; /* Replay */
-		idx = (uint16_t)((idx + 1) & XKCP_REPLAY_HASH_MASK);
-	}
+	if (replay_bucket_find_slot(b, kind, id, ts, token, &idx) < 0)
+		return -1;
 
 	if (b->count >= XKCP_REPLAY_BUCKET_CAP) {
-		/* Evict FIFO-oldest entry using backward-shift deletion */
-		uint16_t hole = b->ring[b->ring_head];
-		uint16_t cur = (uint16_t)((hole + 1) & XKCP_REPLAY_HASH_MASK);
-
-		b->ring_head = (uint16_t)((b->ring_head + 1) % XKCP_REPLAY_BUCKET_CAP);
-		while (b->slots[cur].used) {
-			uint16_t home = replay_slot_hash(b->slots[cur].kind,
-							 b->slots[cur].id,
-							 b->slots[cur].ts,
-							 b->slots[cur].token);
-			if (((uint16_t)(cur - home) & XKCP_REPLAY_HASH_MASK) >=
-			    ((uint16_t)(cur - hole) & XKCP_REPLAY_HASH_MASK)) {
-				b->slots[hole] = b->slots[cur];
-				b->ring[b->slots[hole].ring_pos] = hole;
-				hole = cur;
-			}
-			cur = (uint16_t)((cur + 1) & XKCP_REPLAY_HASH_MASK);
-		}
-		b->slots[hole].used = 0;
-		b->count--;
-
+		replay_bucket_evict_oldest(b);
 		/* Recompute insert slot in case backward shift freed an earlier slot */
 		idx = replay_slot_hash(kind, id, ts, token);
 		while (b->slots[idx].used)
