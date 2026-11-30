@@ -406,8 +406,7 @@ tcp_proxy_accept_cb(struct evconnlistener *listener, evutil_socket_t fd,
 	int is_socks5 = (tunnel->param.proxy_type &&
 			 !strcasecmp(tunnel->param.proxy_type, "socks5"));
 	int is_redir = (tunnel->param.proxy_type &&
-			(!strcasecmp(tunnel->param.proxy_type, "redir") ||
-			 !strcasecmp(tunnel->param.proxy_type, "transparent")));
+			!strcasecmp(tunnel->param.proxy_type, "redir"));
 
 	if (is_socks5) {
 		task->socks5_state = XKCP_S5_GREETING;

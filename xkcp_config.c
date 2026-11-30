@@ -241,14 +241,11 @@ static void parse_tunnel_table(toml_table_t *tab, struct xkcp_param *param)
 		if (!param->proxy_type) {
 			param->proxy_type = strdup(param->target_port > 0 ? "forward" : "redir");
 		}
-		if (!strcasecmp(param->proxy_type, "redir") ||
-		    !strcasecmp(param->proxy_type, "transparent")) {
+		if (!strcasecmp(param->proxy_type, "redir")) {
 			param->dynamic_target = 1;
 		}
 	} else if (param->proto && !strcasecmp(param->proto, "udp")) {
-		if (param->proxy_type &&
-		    (!strcasecmp(param->proxy_type, "redir") ||
-		     !strcasecmp(param->proxy_type, "transparent"))) {
+		if (param->proxy_type && !strcasecmp(param->proxy_type, "redir")) {
 			param->dynamic_target = 1;
 		} else if (param->proxy_type && strcasecmp(param->proxy_type, "forward") != 0) {
 			debug(LOG_WARNING, "[%s] UDP only supports 'forward' or 'redir' proxy mode; correcting proxy_type from [%s] to 'forward'",
@@ -260,8 +257,7 @@ static void parse_tunnel_table(toml_table_t *tab, struct xkcp_param *param)
 		}
 	} else if (param->proxy_type &&
 	    (!strcasecmp(param->proxy_type, "socks5") ||
-	     !strcasecmp(param->proxy_type, "redir") ||
-	     !strcasecmp(param->proxy_type, "transparent"))) {
+	     !strcasecmp(param->proxy_type, "redir"))) {
 		param->dynamic_target = 1;
 	} else if (!param->proxy_type) {
 		if (param->target_port > 0) {

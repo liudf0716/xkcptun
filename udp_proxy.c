@@ -138,8 +138,7 @@ static void udp_proxy_read_cb(evutil_socket_t fd, short what, void *arg)
 		uint16_t target_port = tunnel->param.target_port > 0 ? (uint16_t)tunnel->param.target_port : 53;
 
 		if (tunnel->param.proxy_type &&
-		    (strcasecmp(tunnel->param.proxy_type, "redir") == 0 ||
-		     strcasecmp(tunnel->param.proxy_type, "transparent") == 0)) {
+		    strcasecmp(tunnel->param.proxy_type, "redir") == 0) {
 #ifdef __linux__
 			struct sockaddr_in orig_dst;
 			if (xkcp_lookup_xdns_udp_session(client_sa.sin_addr, client_sa.sin_port, &orig_dst) == 0) {
