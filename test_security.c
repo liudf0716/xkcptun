@@ -439,8 +439,8 @@ static void test_config_and_get_iface_ip(void)
 	assert(xkcp_parse_param(toml_path) == 0);
 	struct xkcp_config *cfg = xkcp_get_config();
 	assert(cfg->param.proxy_type == NULL);
-	assert(cfg->param.allow_legacy_udp == 1);
-	assert(cfg->param.allow_legacy_unauth == 1);
+	assert(cfg->param.allow_legacy_udp == 0);
+	assert(cfg->param.allow_legacy_unauth == 0);
 	assert(cfg->num_tunnels == 5);
 
 	assert(strcmp(cfg->tunnels[0].proxy_type, "forward") == 0 && cfg->tunnels[0].dynamic_target == 1);
