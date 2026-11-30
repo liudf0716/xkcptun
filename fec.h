@@ -53,6 +53,11 @@ typedef void (*fec_pkt_cb)(void *user, const char *pkt, int len);
 void fec_conn_encode(struct fec_conn *c, const char *data, int len,
 		     fec_pkt_cb out, void *user);
 
+/* Validate raw packet FEC header against codec parameters before decoding
+ * or allocating per-peer decoder state. Returns 0 if valid, -1 otherwise. */
+int fec_validate_hdr(const char *pkt, int len,
+		     int datashard, int parityshard, int shard_cap);
+
 /* Feed one received UDP datagram; out is invoked once per recovered raw
  * KCP packet. Data shards are delivered immediately on arrival and may be
  * reordered; only lost shards wait for parity-based reconstruction.

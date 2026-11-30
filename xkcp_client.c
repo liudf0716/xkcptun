@@ -43,6 +43,7 @@
 #include "ikcp.h"
 #include "fec.h"
 #include "xkcp_util.h"
+#include "xkcp_auth.h"
 #include "tcp_proxy.h"
 #include "xkcp_config.h"
 #include "xkcp_client.h"
@@ -56,8 +57,15 @@ extern struct event_base *g_exit_base;
 /* deliver one raw KCP packet (post-FEC-decode) to the session layer */
 static void client_handle_packet(struct xkcp_tunnel *tunnel, char *buf, int nrecv)
 {
-	if (nrecv >= 8 && buf[0] == XKCP_UDP_MAGIC_0 && buf[1] == XKCP_UDP_MAGIC_1) {
-		udp_proxy_handle_server_packet(tunnel, buf, nrecv);
+	if (tunnel && tunnel->param.proto && strcmp(tunnel->param.proto, "udp") == 0) {
+		if (nrecv >= (int)sizeof(struct xkcp_udp_resp_hdr) &&
+		    (uint8_t)buf[0] == XKCP_UDP_MAGIC_0 &&
+		    (uint8_t)buf[1] == XKCP_UDP_MAGIC_1 &&
+		    ((uint8_t)buf[2] == XKCP_UDP_VER_V2 ||
+		     ((uint8_t)buf[2] == XKCP_UDP_VER && tunnel->param.allow_legacy_udp)) &&
+		    (uint8_t)buf[3] == XKCP_UDP_CMD_RESP) {
+			udp_proxy_handle_server_packet(tunnel, buf, nrecv);
+		}
 		return;
 	}
 
@@ -121,9 +129,10 @@ static void xkcp_rcv_cb(const int sock, short int which, void *arg)
 		if (nrecv <= 0)
 			break;
 
-		if (tunnel && from_len >= (socklen_t)sizeof(from) &&
-		    (from.sin_addr.s_addr != tunnel->client_proxy_param.sockaddr.sin_addr.s_addr ||
-		     from.sin_port != tunnel->client_proxy_param.sockaddr.sin_port))
+		if (!tunnel || from_len < (socklen_t)sizeof(from) ||
+		    from.sin_family != AF_INET ||
+		    from.sin_addr.s_addr != tunnel->client_proxy_param.sockaddr.sin_addr.s_addr ||
+		    from.sin_port != tunnel->client_proxy_param.sockaddr.sin_port)
 			continue;
 
 		if (tunnel && tunnel->client_fec)
@@ -183,7 +192,7 @@ static void client_task_list_free(struct xkcp_tunnel *tunnel)
 			bufferevent_free(task->bev);
 			task->bev = NULL;
 		}
-		iqueue_del(&task->head);
+		del_task(task);
 		free(task);
 	}
 }
@@ -199,18 +208,46 @@ static int create_tunnel_instance(struct event_base *base, struct xkcp_manager *
 
 	snprintf(tunnel->name, sizeof(tunnel->name), "%s%s",
 		 p->name ? p->name : "default", name_suffix ? name_suffix : "");
-	tunnel->param = *p;
-	tunnel->param.proto = is_udp ? strdup("udp") : strdup("tcp");
+	xkcp_param_clone(&tunnel->param, p);
+	free(tunnel->param.proto);
+	tunnel->param.proto = strdup(is_udp ? "udp" : "tcp");
+	if (!tunnel->param.proto) {
+		xkcp_param_free(&tunnel->param);
+		free(tunnel);
+		return -1;
+	}
 	tunnel->base = base;
 	tunnel->mgr = mgr;
+	tunnel->xkcp_fd = -1;
 	tunnel->udp_local_fd = -1;
 	iqueue_init(&tunnel->client_task_list);
+	iqueue_init(&tunnel->udp_client_sessions);
+	iqueue_init(&tunnel->udp_server_sessions);
+	iqueue_init(&tunnel->udp_dns_ctxs);
+
+	if (is_udp) {
+		tunnel->replay_cache = xkcp_replay_cache_new();
+		if (!tunnel->replay_cache) {
+			xkcp_param_free(&tunnel->param);
+			free(tunnel);
+			return -1;
+		}
+	}
 
 	/* Resolve remote server address */
-	struct hostent *server = gethostbyname(p->remote_addr);
-	if (!server) {
-		debug(LOG_ERR, "[%s] gethostbyname [%s] failed", tunnel->name, p->remote_addr);
-		free(tunnel->param.proto);
+	struct addrinfo hints, *res = NULL;
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_DGRAM;
+	char port_str[16];
+	snprintf(port_str, sizeof(port_str), "%d", p->remote_port);
+	if (!p->remote_addr ||
+	    getaddrinfo(p->remote_addr, port_str, &hints, &res) != 0 || !res) {
+		debug(LOG_ERR, "[%s] resolve remote_addr [%s] failed", tunnel->name,
+		      p->remote_addr ? p->remote_addr : "");
+		if (res) freeaddrinfo(res);
+		xkcp_replay_cache_free(tunnel->replay_cache);
+		xkcp_param_free(&tunnel->param);
 		free(tunnel);
 		return -1;
 	}
@@ -218,7 +255,9 @@ static int create_tunnel_instance(struct event_base *base, struct xkcp_manager *
 	int xkcp_fd = socket(AF_INET, SOCK_DGRAM, 0);
 	if (xkcp_fd < 0) {
 		debug(LOG_ERR, "[%s] create udp socket failed: %s", tunnel->name, strerror(errno));
-		free(tunnel->param.proto);
+		freeaddrinfo(res);
+		xkcp_replay_cache_free(tunnel->replay_cache);
+		xkcp_param_free(&tunnel->param);
 		free(tunnel);
 		return -1;
 	}
@@ -238,19 +277,18 @@ static int create_tunnel_instance(struct event_base *base, struct xkcp_manager *
 
 	tunnel->client_proxy_param.base = base;
 	tunnel->client_proxy_param.xkcpfd = xkcp_fd;
-	tunnel->client_proxy_param.sockaddr.sin_family = AF_INET;
-	tunnel->client_proxy_param.sockaddr.sin_port = htons(p->remote_port);
-	memcpy((char *)&tunnel->client_proxy_param.sockaddr.sin_addr.s_addr,
-	       (char *)server->h_addr, server->h_length);
+	memcpy(&tunnel->client_proxy_param.sockaddr, res->ai_addr, sizeof(struct sockaddr_in));
 	tunnel->client_proxy_param.addr_len = sizeof(tunnel->client_proxy_param.sockaddr);
 	tunnel->client_proxy_param.fec = tunnel->client_fec;
 	tunnel->client_proxy_param.tunnel = tunnel;
+	freeaddrinfo(res);
 
 	if (is_udp) {
 		if (init_udp_proxy(tunnel) != 0) {
 			close(xkcp_fd);
 			if (tunnel->client_fec) fec_conn_free(tunnel->client_fec);
-			free(tunnel->param.proto);
+			xkcp_replay_cache_free(tunnel->replay_cache);
+			xkcp_param_free(&tunnel->param);
 			free(tunnel);
 			return -1;
 		}
@@ -259,7 +297,8 @@ static int create_tunnel_instance(struct event_base *base, struct xkcp_manager *
 		if (!tunnel->listener) {
 			close(xkcp_fd);
 			if (tunnel->client_fec) fec_conn_free(tunnel->client_fec);
-			free(tunnel->param.proto);
+			xkcp_replay_cache_free(tunnel->replay_cache);
+			xkcp_param_free(&tunnel->param);
 			free(tunnel);
 			return -1;
 		}
@@ -283,6 +322,8 @@ int client_main_loop(void)
 	struct event_base *base = NULL;
 	struct xkcp_manager mgr;
 	struct xkcp_config *cfg = xkcp_get_config();
+
+	xkcp_raise_nofile_limit(65535);
 
 	base = event_base_new();
 	if (!base) {
@@ -337,6 +378,7 @@ int client_main_loop(void)
 	xkcp_cleanup_udp_queue();
 	if (mgr.mon_listener)
 		evconnlistener_free(mgr.mon_listener);
+	xkcp_mon_cleanup();
 
 	iqueue_head *p, *n;
 	for (p = mgr.tunnel_list.next, n = p->next; p != &mgr.tunnel_list; p = n, n = p->next) {
@@ -362,6 +404,8 @@ int client_main_loop(void)
 		client_task_list_free(t);
 		if (t->client_fec)
 			fec_conn_free(t->client_fec);
+		xkcp_replay_cache_free(t->replay_cache);
+		xkcp_param_free(&t->param);
 		iqueue_del(&t->node);
 		free(t);
 	}

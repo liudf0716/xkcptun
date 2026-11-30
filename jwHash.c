@@ -34,36 +34,37 @@ limitations under the License.
 // http://stackoverflow.com/questions/1383363/is-my-spin-lock-implementation-correct-and-optimal
 
 // http://stackoverflow.com/a/12996028
-// hash function for int keys
-static inline long int hashInt(long int x)
+// hash function for int keys (unsigned to avoid signed shift/overflow UB)
+static inline size_t hashInt(long int x)
 {
-	x = ((x >> 16) ^ x) * 0x45d9f3b;
-	x = ((x >> 16) ^ x) * 0x45d9f3b;
-	x = ((x >> 16) ^ x);
-	return x;
+	unsigned long ux = (unsigned long)x;
+	ux = ((ux >> 16) ^ ux) * 0x45d9f3bUL;
+	ux = ((ux >> 16) ^ ux) * 0x45d9f3bUL;
+	ux = ((ux >> 16) ^ ux);
+	return (size_t)ux;
 }
 
 // http://www.cse.yorku.ca/~oz/hash.html
 // hash function for string keys djb2
-static inline long int hashString(char * str)
+static inline size_t hashString(const char * str)
 {
 	unsigned long hash = 5381;
 	int c;
 
-	while ((c = *str++))
-		hash = ((hash << 5) + hash) + c; /* hash * 33 + c */
-	return hash;
+	while ((c = (unsigned char)*str++))
+		hash = ((hash << 5) + hash) + (unsigned long)c; /* hash * 33 + c */
+	return (size_t)hash;
 }
 
 // helper for copying string keys and values
-static inline char * copystring(char * value)
+static inline char * copystring(const char * value)
 {
+	if (!value)
+		return NULL;
 	size_t len = strlen(value);
 	char * copy = (char *)malloc(len + 1);
-	if(!copy) {
-		printf("Unable to allocate string value %s\n",value);
-		abort();
-	}
+	if (!copy)
+		return NULL;
 	memcpy(copy, value, len + 1);
 	return copy;
 }
@@ -75,6 +76,8 @@ static inline char * copystring(char * value)
 // Create hash table
 jwHashTable *create_hash( size_t buckets )
 {
+	if (buckets == 0)
+		return NULL;
 	// allocate space
 	jwHashTable *table= (jwHashTable *)malloc(sizeof(jwHashTable));
 	if(!table) {
@@ -94,6 +97,9 @@ jwHashTable *create_hash( size_t buckets )
 	// setup
 	table->bucket = (jwHashEntry **)malloc(buckets*sizeof(void*));
 	if( !table->bucket ) {
+#ifdef HASHTHREADED
+		free((void *)table->locks);
+#endif
 		free(table);
 		return NULL;
 	}
@@ -105,7 +111,7 @@ jwHashTable *create_hash( size_t buckets )
 
 void delete_hash( jwHashTable *table,  hashtable_free_item_callback free_cb, HASHVALTAG ktype, HASHVALTAG vtype)
 {
-	int i = 0;
+	size_t i = 0;
 	if (!table || !table->bucket)
 		return;
 	for(; i < table->buckets; i++) {
@@ -152,6 +158,9 @@ void delete_hash( jwHashTable *table,  hashtable_free_item_callback free_cb, HAS
 // Add str to table - keyed by string
 HASHRESULT add_str_by_str( jwHashTable *table, char *key, char *value )
 {
+	if (!table || !table->bucket || table->buckets == 0 || !key || !value)
+		return HASHNOTFOUND;
+
 	// compute hash on key
 	size_t hash = hashString(key) % table->buckets;
 	HASH_DEBUG("adding %s -> %s hash: %ld\n",key,value,hash);
@@ -170,8 +179,11 @@ HASHRESULT add_str_by_str( jwHashTable *table, char *key, char *value )
 		// check for replacing entry
 		if(0==strcmp(entry->key.strValue,key) && 0!=strcmp(value,entry->value.strValue))
 		{
+			char *newval = copystring(value);
+			if (!newval)
+				return HASHOOM;
 			free(entry->value.strValue);
-			entry->value.strValue = copystring(value);
+			entry->value.strValue = newval;
 			return HASHREPLACEDVALUE;
 		}
 		// move to next entry
@@ -181,10 +193,21 @@ HASHRESULT add_str_by_str( jwHashTable *table, char *key, char *value )
 	// create a new entry and add at head of bucket
 	HASH_DEBUG("creating new entry\n");
 	entry = (jwHashEntry *)malloc(sizeof(jwHashEntry));
+	if (!entry)
+		return HASHOOM;
 	HASH_DEBUG("new entry: %x\n",entry);
 	entry->key.strValue = copystring(key);
+	if (!entry->key.strValue) {
+		free(entry);
+		return HASHOOM;
+	}
 	entry->valtag = HASHSTRING;
 	entry->value.strValue = copystring(value);
+	if (!entry->value.strValue) {
+		free(entry->key.strValue);
+		free(entry);
+		return HASHOOM;
+	}
 	entry->next = table->bucket[hash];
 	table->bucket[hash] = entry;
 	HASH_DEBUG("added entry\n");
@@ -193,6 +216,9 @@ HASHRESULT add_str_by_str( jwHashTable *table, char *key, char *value )
 
 HASHRESULT add_dbl_by_str( jwHashTable *table, char *key, double value )
 {
+	if (!table || !table->bucket || table->buckets == 0 || !key)
+		return HASHNOTFOUND;
+
 	// compute hash on key
 	size_t hash = hashString(key) % table->buckets;
 	HASH_DEBUG("adding %s -> %f hash: %ld\n",key,value,hash);
@@ -221,8 +247,14 @@ HASHRESULT add_dbl_by_str( jwHashTable *table, char *key, double value )
 	// create a new entry and add at head of bucket
 	HASH_DEBUG("creating new entry\n");
 	entry = (jwHashEntry *)malloc(sizeof(jwHashEntry));
+	if (!entry)
+		return HASHOOM;
 	HASH_DEBUG("new entry: %x\n",entry);
 	entry->key.strValue = copystring(key);
+	if (!entry->key.strValue) {
+		free(entry);
+		return HASHOOM;
+	}
 	entry->valtag = HASHNUMERIC;
 	entry->value.dblValue = value;
 	entry->next = table->bucket[hash];
@@ -233,6 +265,9 @@ HASHRESULT add_dbl_by_str( jwHashTable *table, char *key, double value )
 
 HASHRESULT add_int_by_str( jwHashTable *table, char *key, long int value )
 {
+	if (!table || !table->bucket || table->buckets == 0 || !key)
+		return HASHNOTFOUND;
+
 	// compute hash on key
 	size_t hash = hashString(key);
 	hash %= table->buckets;
@@ -256,12 +291,21 @@ HASHRESULT add_int_by_str( jwHashTable *table, char *key, long int value )
 	{
 		HASH_DEBUG("checking entry: %x\n",entry);
 		// check for already indexed
-		if(0==strcmp(entry->key.strValue,key) && value==entry->value.intValue)
+		if(0==strcmp(entry->key.strValue,key) && value==entry->value.intValue) {
+#ifdef HASHTHREADED
+			__sync_synchronize();
+			table->locks[hash] = 0;
+#endif
 			return HASHALREADYADDED;
+		}
 		// check for replacing entry
 		if(0==strcmp(entry->key.strValue,key) && value!=entry->value.intValue)
 		{
 			entry->value.intValue = value;
+#ifdef HASHTHREADED
+			__sync_synchronize();
+			table->locks[hash] = 0;
+#endif
 			return HASHREPLACEDVALUE;
 		}
 		// move to next entry
@@ -271,15 +315,29 @@ HASHRESULT add_int_by_str( jwHashTable *table, char *key, long int value )
 	// create a new entry and add at head of bucket
 	HASH_DEBUG("creating new entry\n");
 	entry = (jwHashEntry *)malloc(sizeof(jwHashEntry));
+	if (!entry) {
+#ifdef HASHTHREADED
+		__sync_synchronize();
+		table->locks[hash] = 0;
+#endif
+		return HASHOOM;
+	}
 	HASH_DEBUG("new entry: %x\n",entry);
 	entry->key.strValue = copystring(key);
+	if (!entry->key.strValue) {
+		free(entry);
+#ifdef HASHTHREADED
+		__sync_synchronize();
+		table->locks[hash] = 0;
+#endif
+		return HASHOOM;
+	}
 	entry->valtag = HASHNUMERIC;
 	entry->value.intValue = value;
 	entry->next = table->bucket[hash];
 	table->bucket[hash] = entry;
 	HASH_DEBUG("added entry\n");
 #ifdef HASHTHREADED
-unlock:
 	__sync_synchronize(); // memory barrier
 	table->locks[hash] = 0;
 #endif
@@ -289,7 +347,9 @@ unlock:
 
 HASHRESULT hash_iterator(jwHashTable *table, process_hash_value_callback process_cb, HASHVALTAG type)
 {
-	for(int i = 0; i < table->buckets; i++) {
+	if (!table || !table->bucket || !process_cb)
+		return HASHNOTFOUND;
+	for(size_t i = 0; i < table->buckets; i++) {
 		jwHashEntry *entry = table->bucket[i];
 		while(entry) {
 			switch(type) {
@@ -314,6 +374,9 @@ HASHRESULT hash_iterator(jwHashTable *table, process_hash_value_callback process
 
 HASHRESULT get_ptr_by_str(jwHashTable *table, char *key, void **ptr)
 {
+	if (!table || !table->bucket || table->buckets == 0 || !key || !ptr)
+		return HASHNOTFOUND;
+
 	// compute hash on key
 	size_t hash = hashString(key) % table->buckets;
 	HASH_DEBUG("adding %s -> %x hash: %ld\n",key,ptr,hash);
@@ -340,6 +403,9 @@ HASHRESULT get_ptr_by_str(jwHashTable *table, char *key, void **ptr)
 
 HASHRESULT add_ptr_by_str( jwHashTable *table, char *key, void *ptr )
 {
+	if (!table || !table->bucket || table->buckets == 0 || !key)
+		return HASHNOTFOUND;
+
 	// compute hash on key
 	size_t hash = hashString(key) % table->buckets;
 	HASH_DEBUG("adding %s -> %x hash: %ld\n",key,ptr,hash);
@@ -368,8 +434,14 @@ HASHRESULT add_ptr_by_str( jwHashTable *table, char *key, void *ptr )
 	// create a new entry and add at head of bucket
 	HASH_DEBUG("creating new entry\n");
 	entry = (jwHashEntry *)malloc(sizeof(jwHashEntry));
+	if (!entry)
+		return HASHOOM;
 	HASH_DEBUG("new entry: %x\n",entry);
 	entry->key.strValue = copystring(key);
+	if (!entry->key.strValue) {
+		free(entry);
+		return HASHOOM;
+	}
 	entry->valtag = HASHPTR;
 	entry->value.ptrValue = ptr;
 	entry->next = table->bucket[hash];
@@ -381,6 +453,9 @@ HASHRESULT add_ptr_by_str( jwHashTable *table, char *key, void *ptr )
 // Delete by string
 HASHRESULT del_by_str( jwHashTable *table, char *key )
 {
+	if (!table || !table->bucket || table->buckets == 0 || !key)
+		return HASHNOTFOUND;
+
 	// compute hash on key
 	size_t hash = hashString(key) % table->buckets;
 	HASH_DEBUG("deleting: %s hash: %ld\n",key,hash);
@@ -419,6 +494,8 @@ HASHRESULT del_by_str( jwHashTable *table, char *key )
 // Lookup str - keyed by str
 HASHRESULT get_str_by_str( jwHashTable *table, char *key, char **value )
 {
+	if (!table || !table->bucket || table->buckets == 0 || !key || !value)
+		return HASHNOTFOUND;
 	// compute hash on key
 	size_t hash = hashString(key) % table->buckets;
 	HASH_DEBUG("fetching %s -> ?? hash: %d\n",key,hash);
@@ -446,6 +523,8 @@ HASHRESULT get_str_by_str( jwHashTable *table, char *key, char **value )
 // Lookup int - keyed by str
 HASHRESULT get_int_by_str( jwHashTable *table, char *key, int *i )
 {
+	if (!table || !table->bucket || table->buckets == 0 || !key || !i)
+		return HASHNOTFOUND;
 	// compute hash on key
 	size_t hash = hashString(key) % table->buckets;
 	HASH_DEBUG("fetching %s -> ?? hash: %d\n",key,hash);
@@ -473,6 +552,8 @@ HASHRESULT get_int_by_str( jwHashTable *table, char *key, int *i )
 // Lookup dbl - keyed by str
 HASHRESULT get_dbl_by_str( jwHashTable *table, char *key, double *val )
 {
+	if (!table || !table->bucket || table->buckets == 0 || !key || !val)
+		return HASHNOTFOUND;
 	// compute hash on key
 	size_t hash = hashString(key) % table->buckets;
 	HASH_DEBUG("fetching %s -> ?? hash: %d\n",key,hash);
@@ -503,6 +584,8 @@ HASHRESULT get_dbl_by_str( jwHashTable *table, char *key, double *val )
 // Add to table - keyed by int
 HASHRESULT add_str_by_int( jwHashTable *table, long int key, char *value )
 {
+	if (!table || !table->bucket || table->buckets == 0 || !value)
+		return HASHNOTFOUND;
 	// compute hash on key
 	size_t hash = hashInt(key) % table->buckets;
 	HASH_DEBUG("adding %d -> %s hash: %d\n",key,value,hash);
@@ -521,8 +604,11 @@ HASHRESULT add_str_by_int( jwHashTable *table, long int key, char *value )
 		// check for replacing entry
 		if(entry->key.intValue==key && 0!=strcmp(value,entry->value.strValue))
 		{
+			char *newval = copystring(value);
+			if (!newval)
+				return HASHOOM;
 			free(entry->value.strValue);
-			entry->value.strValue = copystring(value);
+			entry->value.strValue = newval;
 			return HASHREPLACEDVALUE;
 		}
 		// move to next entry
@@ -532,10 +618,16 @@ HASHRESULT add_str_by_int( jwHashTable *table, long int key, char *value )
 	// create a new entry and add at head of bucket
 	HASH_DEBUG("creating new entry\n");
 	entry = (jwHashEntry *)malloc(sizeof(jwHashEntry));
+	if (!entry)
+		return HASHOOM;
 	HASH_DEBUG("new entry: %x\n",entry);
 	entry->key.intValue = key;
 	entry->valtag = HASHSTRING;
 	entry->value.strValue = copystring(value);
+	if (!entry->value.strValue) {
+		free(entry);
+		return HASHOOM;
+	}
 	entry->next = table->bucket[hash];
 	table->bucket[hash] = entry;
 	HASH_DEBUG("added entry\n");
@@ -545,6 +637,8 @@ HASHRESULT add_str_by_int( jwHashTable *table, long int key, char *value )
 // Add dbl to table - keyed by int
 HASHRESULT add_dbl_by_int( jwHashTable* table, long int key, double value )
 {
+	if (!table || !table->bucket || table->buckets == 0)
+		return HASHNOTFOUND;
 	// compute hash on key
 	size_t hash = hashInt(key) % table->buckets;
 	HASH_DEBUG("adding %d -> %f hash: %d\n",key,value,hash);
@@ -573,6 +667,8 @@ HASHRESULT add_dbl_by_int( jwHashTable* table, long int key, double value )
 	// create a new entry and add at head of bucket
 	HASH_DEBUG("creating new entry\n");
 	entry = (jwHashEntry *)malloc(sizeof(jwHashEntry));
+	if (!entry)
+		return HASHOOM;
 	HASH_DEBUG("new entry: %x\n",entry);
 	entry->key.intValue = key;
 	entry->valtag = HASHNUMERIC;
@@ -585,6 +681,8 @@ HASHRESULT add_dbl_by_int( jwHashTable* table, long int key, double value )
 
 HASHRESULT add_int_by_int( jwHashTable* table, long int key, long int value )
 {
+	if (!table || !table->bucket || table->buckets == 0)
+		return HASHNOTFOUND;
 	// compute hash on key
 	size_t hash = hashInt(key) % table->buckets;
 	HASH_DEBUG("adding %d -> %d hash: %d\n",key,value,hash);
@@ -613,6 +711,8 @@ HASHRESULT add_int_by_int( jwHashTable* table, long int key, long int value )
 	// create a new entry and add at head of bucket
 	HASH_DEBUG("creating new entry\n");
 	entry = (jwHashEntry *)malloc(sizeof(jwHashEntry));
+	if (!entry)
+		return HASHOOM;
 	HASH_DEBUG("new entry: %x\n",entry);
 	entry->key.intValue = key;
 	entry->valtag = HASHNUMERIC;
@@ -627,6 +727,8 @@ HASHRESULT add_int_by_int( jwHashTable* table, long int key, long int value )
 // Delete by int
 HASHRESULT del_by_int( jwHashTable* table, long int key )
 {
+	if (!table || !table->bucket || table->buckets == 0)
+		return HASHNOTFOUND;
 	// compute hash on key
 	size_t hash = hashInt(key) % table->buckets;
 	HASH_DEBUG("deleting: %d hash: %d\n",key,hash);
@@ -664,6 +766,8 @@ HASHRESULT del_by_int( jwHashTable* table, long int key )
 // Lookup str - keyed by int
 HASHRESULT get_str_by_int( jwHashTable *table, long int key, char **value )
 {
+	if (!table || !table->bucket || table->buckets == 0 || !value)
+		return HASHNOTFOUND;
 	// compute hash on key
 	size_t hash = hashInt(key) % table->buckets;
 	HASH_DEBUG("fetching %d -> ?? hash: %d\n",key,hash);

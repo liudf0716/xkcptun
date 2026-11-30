@@ -104,6 +104,36 @@ static int fec_parse_hdr(const char *pkt, int len, int *parity, uint8_t *idx,
 	return 0;
 }
 
+int fec_validate_hdr(const char *pkt, int len,
+		     int datashard, int parityshard, int shard_cap)
+{
+	int parity;
+	uint8_t idx;
+	uint16_t gid, size, olen;
+
+	if (!pkt || datashard < 1 || datashard > FEC_SHARD_MAX ||
+	    parityshard < 0 || parityshard > FEC_SHARD_MAX ||
+	    datashard + parityshard > 64 ||
+	    shard_cap <= 0 || shard_cap > 60000)
+		return -1;
+
+	if (fec_parse_hdr(pkt, len, &parity, &idx, &gid, &size, &olen) < 0)
+		return -1;
+
+	if (size < FEC_LEN_PREFIX || size > FEC_LEN_PREFIX + shard_cap)
+		return -1;
+
+	if (!parity) {
+		if (idx >= datashard)
+			return -1;
+	} else {
+		if (idx < datashard || idx >= datashard + parityshard || olen != size)
+			return -1;
+	}
+
+	return 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* decoder group                                                       */
 /* ------------------------------------------------------------------ */
@@ -169,10 +199,12 @@ struct fec_conn *fec_conn_new(int datashard, int parityshard, int shard_cap)
 	c->r_eff = c->r;
 	c->cap = shard_cap;
 
-	c->coef = malloc((size_t)c->r * c->k);
-	if (!c->coef) {
-		free(c);
-		return NULL;
+	if (c->r > 0) {
+		c->coef = malloc((size_t)c->r * c->k);
+		if (!c->coef) {
+			free(c);
+			return NULL;
+		}
 	}
 
 	/* Seed the tx group id from a random offset instead of 0.  The rx
@@ -335,6 +367,8 @@ static void fec_emit_parity(struct fec_conn *c, fec_pkt_cb out, void *user)
 	c->tx_cnt = 0;
 }
 
+static void fec_reclaim_expired(struct fec_conn *c, uint32_t now);
+
 void fec_conn_tick(struct fec_conn *c, fec_pkt_cb out, void *user)
 {
 	uint32_t now;
@@ -343,6 +377,7 @@ void fec_conn_tick(struct fec_conn *c, fec_pkt_cb out, void *user)
 		return;
 
 	now = now_ms();
+	fec_reclaim_expired(c, now);
 
 	/* re-adapt the parity ratio every 5s from the observed share of
 	 * shards that had to be reconstructed (i.e. were lost in transit) */
@@ -386,6 +421,30 @@ static void grp_reset(struct fec_grp *g, int n)
 	memset(g, 0, sizeof(*g));
 }
 
+static void grp_drop_payloads(struct fec_grp *g, int n)
+{
+	int j;
+	if (g->shard) {
+		for (j = 0; j < n; j++) {
+			free(g->shard[j]);
+			g->shard[j] = NULL;
+		}
+	}
+	g->bitmap = 0;
+	g->cnt = 0;
+	g->done = 1;
+}
+
+static void fec_reclaim_expired(struct fec_conn *c, uint32_t now)
+{
+	int i;
+	for (i = 0; i < FEC_RX_GROUPS; i++) {
+		struct fec_grp *e = &c->grp[i];
+		if (e->shard && (uint32_t)(now - e->tick) > FEC_GRP_TTL_MS)
+			grp_reset(e, c->n);
+	}
+}
+
 /* Find a group by id, including already-completed ones, so that late or
  * duplicate packets for a finished group are recognized and dropped
  * instead of spawning a bogus new group. */
@@ -400,7 +459,8 @@ static struct fec_grp *grp_find(struct fec_conn *c, uint16_t gid)
 
 static struct fec_grp *grp_create(struct fec_conn *c, uint16_t gid, uint32_t now)
 {
-	struct fec_grp *g = NULL, *oldest = NULL;
+	struct fec_grp *g = NULL, *oldest_done = NULL, *oldest = NULL;
+	uint32_t max_done_age = 0, max_age = 0;
 	int i;
 
 	/* prefer a genuinely free slot */
@@ -410,13 +470,23 @@ static struct fec_grp *grp_create(struct fec_conn *c, uint16_t gid, uint32_t now
 			break;
 		}
 
-	/* ring full: recycle the oldest pending group */
+	/* ring full: prefer recycling an already-completed group first,
+	 * otherwise recycle the oldest pending group */
 	if (!g) {
 		for (i = 0; i < FEC_RX_GROUPS; i++) {
 			struct fec_grp *e = &c->grp[i];
-			if (!oldest || e->tick < oldest->tick)
+			uint32_t age = (uint32_t)(now - e->tick);
+			if (e->done && (!oldest_done || age >= max_done_age)) {
+				oldest_done = e;
+				max_done_age = age;
+			}
+			if (!oldest || age >= max_age) {
 				oldest = e;
+				max_age = age;
+			}
 		}
+		if (oldest_done)
+			oldest = oldest_done;
 		if (!oldest)
 			return NULL;
 		grp_reset(oldest, c->n);
@@ -531,7 +601,18 @@ static void grp_finish(struct fec_conn *c, struct fec_grp *g,
 
 	if (m == 0)
 		return;	/* every data shard arrived on its own */
-	if (m > np || width <= 0)
+	if (width < FEC_LEN_PREFIX || width > FEC_LEN_PREFIX + c->cap) {
+		grp_drop_payloads(g, c->n);
+		return;
+	}
+	for (a = 0; a < np; a++) {
+		int pr_idx = c->k + par_rows[a];
+		if (g->slen[pr_idx] != width || g->olen[pr_idx] != width) {
+			grp_drop_payloads(g, c->n);
+			return;
+		}
+	}
+	if (m > np)
 		return;	/* not decodable yet; more parity may still arrive */
 
 	M = malloc((size_t)m * m);
@@ -605,13 +686,13 @@ static void grp_finish(struct fec_conn *c, struct fec_grp *g,
 void fec_conn_decode(struct fec_conn *c, const char *pkt, int len,
 		     fec_pkt_cb out, void *user)
 {
-	int parity, i;
+	int parity;
 	uint8_t idx;
 	uint16_t gid, size, olen;
 	struct fec_grp *g;
 	uint32_t now;
 
-	if (!c || !out)
+	if (!c || !out || !pkt)
 		return;
 
 	if (fec_parse_hdr(pkt, len, &parity, &idx, &gid, &size, &olen) < 0) {
@@ -624,28 +705,22 @@ void fec_conn_decode(struct fec_conn *c, const char *pkt, int len,
 		return;
 	}
 
-	if (idx >= c->n)
+	if (size < FEC_LEN_PREFIX || size > FEC_LEN_PREFIX + c->cap)
 		return;
+	if (!parity) {
+		if (idx >= c->k)
+			return;
+	} else {
+		if (idx < c->k || idx >= c->n || olen != size)
+			return;
+	}
 
 	now = now_ms();
 	c->tick = now;
 	c->rx_shards++;
 
-	/* drop pending groups that stayed incomplete past the TTL so their
-	 * buffers and gid dedup state don't linger until the ring recycles */
-	for (i = 0; i < FEC_RX_GROUPS; i++) {
-		struct fec_grp *e = &c->grp[i];
-		if (e->shard && !e->done && now - e->tick > FEC_GRP_TTL_MS) {
-			int j;
-			for (j = 0; j < c->n; j++) {
-				free(e->shard[j]);
-				e->shard[j] = NULL;
-			}
-			e->bitmap = 0;
-			e->cnt = 0;
-			e->done = 1;
-		}
-	}
+	/* drop expired pending and completed groups on TTL */
+	fec_reclaim_expired(c, now);
 
 	g = grp_find(c, gid);
 	if (!g) {
@@ -653,10 +728,11 @@ void fec_conn_decode(struct fec_conn *c, const char *pkt, int len,
 		if (!g)
 			return;
 	}
-	g->tick = now;
 
 	if (g->done || (g->bitmap & ((uint64_t)1 << idx)))
 		return;	/* duplicate or already delivered */
+
+	g->tick = now;
 
 	if (!parity)
 		olen = size;	/* data: padding equals stored size */
@@ -682,8 +758,9 @@ void fec_conn_decode(struct fec_conn *c, const char *pkt, int len,
 
 		grp_finish(c, g, out, user);
 		/* the group is finished once every data shard has been
-		 * delivered; otherwise it stays pending for late parity */
-		if ((g->bitmap & mask) == mask)
-			g->done = 1;
+		 * delivered; free payload buffers immediately while keeping
+		 * the gid tombstone until TTL */
+		if (!g->done && (g->bitmap & mask) == mask)
+			grp_drop_payloads(g, c->n);
 	}
 }

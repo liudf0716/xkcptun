@@ -33,7 +33,11 @@
 #include "xkcp_config.h"
 #include "commandline.h"
 #include "debug.h"
+#ifdef XKCP_HAVE_GEN_VERSION_H
+#include <xkcp_version_gen.h>
+#else
 #include "version.h"
+#endif
 
 static struct option long_options[] = {
 	{ "key",		required_argument,	NULL, GETOPT_VAL_KEY},

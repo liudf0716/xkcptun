@@ -53,6 +53,7 @@ After=network.target
 [Service]
 Type=simple
 User=root
+LimitNOFILE=65535
 ExecStart=/usr/bin/xkcp_client -c /etc/xkcptun/client.toml -f
 Restart=always
 RestartSec=5

@@ -17,6 +17,8 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <inttypes.h>
+#include <stdint.h>
+#include <limits.h>
 
 
 
@@ -168,7 +170,10 @@ void ikcp_allocator(void* (*new_malloc)(size_t), void (*new_free)(void*))
 // allocate a new kcp segment
 static IKCPSEG* ikcp_segment_new(ikcpcb *kcp, int size)
 {
-	return (IKCPSEG*)ikcp_malloc(sizeof(IKCPSEG) + size);
+	(void)kcp;
+	if (size < 0 || (size_t)size > SIZE_MAX - sizeof(IKCPSEG))
+		return NULL;
+	return (IKCPSEG*)ikcp_malloc(sizeof(IKCPSEG) + (size_t)size);
 }
 
 // delete a segment
@@ -199,8 +204,7 @@ static int ikcp_canlog(const ikcpcb *kcp, int mask)
 // output segment
 static int ikcp_output(ikcpcb *kcp, const void *data, int size)
 {
-	assert(kcp);
-	assert(kcp->output);
+	if (!kcp || !kcp->output) return 0;
 	if (ikcp_canlog(kcp, IKCP_LOG_OUTPUT)) {
 		ikcp_log(kcp, IKCP_LOG_OUTPUT, "[RO] %ld bytes", (long)size);
 	}
@@ -302,7 +306,6 @@ ikcpcb* ikcp_create(IUINT32 conv, void *user)
 //---------------------------------------------------------------------
 void ikcp_release(ikcpcb *kcp)
 {
-	assert(kcp);
 	if (kcp) {
 		IKCPSEG *seg;
 		while (!iqueue_is_empty(&kcp->snd_buf)) {
@@ -484,7 +487,6 @@ int ikcp_send(ikcpcb *kcp, const char *buffer, int len)
 				int capacity = kcp->mss - old->len;
 				int extend = (len < capacity)? len : capacity;
 				seg = ikcp_segment_new(kcp, old->len + extend);
-				assert(seg);
 				if (seg == NULL) {
 					return -2;
 				}
@@ -517,8 +519,14 @@ int ikcp_send(ikcpcb *kcp, const char *buffer, int len)
 	for (i = 0; i < count; i++) {
 		int size = len > (int)kcp->mss ? (int)kcp->mss : len;
 		seg = ikcp_segment_new(kcp, size);
-		assert(seg);
 		if (seg == NULL) {
+			while (i > 0 && !iqueue_is_empty(&kcp->snd_queue)) {
+				IKCPSEG *tail = iqueue_entry(kcp->snd_queue.prev, IKCPSEG, node);
+				iqueue_del(&tail->node);
+				ikcp_segment_delete(kcp, tail);
+				kcp->nsnd_que--;
+				i--;
+			}
 			return -2;
 		}
 		if (buffer && len > 0) {
@@ -631,22 +639,30 @@ static void ikcp_parse_fastack(ikcpcb *kcp, IUINT32 sn)
 //---------------------------------------------------------------------
 // ack append
 //---------------------------------------------------------------------
-static void ikcp_ack_push(ikcpcb *kcp, IUINT32 sn, IUINT32 ts)
+static int ikcp_ack_push(ikcpcb *kcp, IUINT32 sn, IUINT32 ts)
 {
-	size_t newsize = kcp->ackcount + 1;
+	size_t newsize = (size_t)kcp->ackcount + 1;
 	IUINT32 *ptr;
 
-	if (newsize > kcp->ackblock) {
+	if (newsize > (size_t)(~(IUINT32)0))
+		return -1;
+
+	if (newsize > (size_t)kcp->ackblock) {
 		IUINT32 *acklist;
 		size_t newblock;
 
-		for (newblock = 8; newblock < newsize; newblock <<= 1);
-		acklist = (IUINT32*)ikcp_malloc(newblock * sizeof(IUINT32) * 2);
-
-		if (acklist == NULL) {
-			assert(acklist != NULL);
-			abort();
+		for (newblock = 8; newblock < newsize; ) {
+			if (newblock > SIZE_MAX / 2)
+				return -1;
+			newblock <<= 1;
 		}
+		if (newblock > (size_t)(~(IUINT32)0) ||
+		    newblock > SIZE_MAX / (sizeof(IUINT32) * 2))
+			return -1;
+
+		acklist = (IUINT32*)ikcp_malloc(newblock * sizeof(IUINT32) * 2);
+		if (acklist == NULL)
+			return -1;
 
 		if (kcp->acklist != NULL) {
 			size_t x;
@@ -658,13 +674,14 @@ static void ikcp_ack_push(ikcpcb *kcp, IUINT32 sn, IUINT32 ts)
 		}
 
 		kcp->acklist = acklist;
-		kcp->ackblock = newblock;
+		kcp->ackblock = (IUINT32)newblock;
 	}
 
 	ptr = &kcp->acklist[kcp->ackcount * 2];
 	ptr[0] = sn;
 	ptr[1] = ts;
 	kcp->ackcount++;
+	return 0;
 }
 
 static void ikcp_ack_get(const ikcpcb *kcp, int p, IUINT32 *sn, IUINT32 *ts)
@@ -753,7 +770,7 @@ int ikcp_input(ikcpcb *kcp, const char *data, long size)
 		ikcp_log(kcp, IKCP_LOG_INPUT, "[RI] %ld bytes", size);
 	}
 
-	if (data == NULL || size < IKCP_OVERHEAD) return -1;
+	if (data == NULL || size < (long)IKCP_OVERHEAD) return -1;
 
 	while (1) {
 		IUINT32 ts, sn, len, una, conv;
@@ -761,7 +778,7 @@ int ikcp_input(ikcpcb *kcp, const char *data, long size)
 		IUINT8 cmd, frg;
 		IKCPSEG *seg;
 
-		if (size < (int)IKCP_OVERHEAD) break;
+		if (size < (long)IKCP_OVERHEAD) break;
 
 		data = ikcp_decode32u(data, &conv);
 		if (conv != kcp->conv) return -1;
@@ -776,7 +793,7 @@ int ikcp_input(ikcpcb *kcp, const char *data, long size)
 
 		size -= IKCP_OVERHEAD;
 
-		if (len > (IUINT32)size) return -2;
+		if (size < 0 || (unsigned long)len > (unsigned long)size) return -2;
 
 		if (cmd != IKCP_CMD_PUSH && cmd != IKCP_CMD_ACK &&
 			cmd != IKCP_CMD_WASK && cmd != IKCP_CMD_WINS) 
@@ -813,9 +830,16 @@ int ikcp_input(ikcpcb *kcp, const char *data, long size)
 					"input psh: sn=%" PRIu32 " ts=%" PRIu32, sn, ts);
 			}
 			if (_itimediff(sn, kcp->rcv_nxt + kcp->rcv_wnd) < 0) {
-				ikcp_ack_push(kcp, sn, ts);
 				if (_itimediff(sn, kcp->rcv_nxt) >= 0) {
-					seg = ikcp_segment_new(kcp, len);
+					if (len > (IUINT32)INT_MAX)
+						return -2;
+					seg = ikcp_segment_new(kcp, (int)len);
+					if (seg == NULL)
+						return -4;
+					if (ikcp_ack_push(kcp, sn, ts) < 0) {
+						ikcp_segment_delete(kcp, seg);
+						return -4;
+					}
 					seg->conv = conv;
 					seg->cmd = cmd;
 					seg->frg = frg;
@@ -830,6 +854,8 @@ int ikcp_input(ikcpcb *kcp, const char *data, long size)
 					}
 
 					ikcp_parse_data(kcp, seg);
+				} else {
+					ikcp_ack_push(kcp, sn, ts);
 				}
 			}
 		}
@@ -853,7 +879,7 @@ int ikcp_input(ikcpcb *kcp, const char *data, long size)
 		}
 
 		data += len;
-		size -= len;
+		size -= (long)len;
 	}
 
 	if (flag != 0) {
@@ -1330,6 +1356,50 @@ IUINT32 ikcp_getconv(const void *ptr)
 	IUINT32 conv;
 	ikcp_decode32u((const char*)ptr, &conv);
 	return conv;
+}
+
+int ikcp_rcvbuf_count(const ikcpcb *kcp)
+{
+	return kcp ? (int)kcp->nrcv_buf : 0;
+}
+
+int ikcp_sndbuf_count(const ikcpcb *kcp)
+{
+	return kcp ? (int)kcp->nsnd_buf : 0;
+}
+
+int ikcp_rcv_queued_bytes(const ikcpcb *kcp)
+{
+	const struct IQUEUEHEAD *p;
+	size_t total = 0;
+
+	if (!kcp)
+		return 0;
+	for (p = kcp->rcv_queue.next; p != &kcp->rcv_queue; p = p->next) {
+		const IKCPSEG *seg = iqueue_entry(p, const IKCPSEG, node);
+		if (total > (size_t)INT_MAX - seg->len)
+			return INT_MAX;
+		total += seg->len;
+	}
+	for (p = kcp->rcv_buf.next; p != &kcp->rcv_buf; p = p->next) {
+		const IKCPSEG *seg = iqueue_entry(p, const IKCPSEG, node);
+		if (total > (size_t)INT_MAX - seg->len)
+			return INT_MAX;
+		total += seg->len;
+	}
+	return (int)total;
+}
+
+int ikcp_rcv_head_info(const ikcpcb *kcp, IUINT32 *frg, IUINT32 *len)
+{
+	const IKCPSEG *seg;
+
+	if (!kcp || iqueue_is_empty(&kcp->rcv_queue))
+		return -1;
+	seg = iqueue_entry(kcp->rcv_queue.next, const IKCPSEG, node);
+	if (frg) *frg = seg->frg;
+	if (len) *len = seg->len;
+	return 0;
 }
 
 

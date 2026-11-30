@@ -2,21 +2,21 @@ cmake_minimum_required(VERSION 3.10)
 
 project(xkcptun C)
 
-# Automatically update version.h from git if available (both at configure time and every build)
-find_program(GIT_EXECUTABLE git)
-if(GIT_EXECUTABLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
-	execute_process(
-		COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/update_version.sh
-		WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-		OUTPUT_QUIET
-		ERROR_QUIET
-	)
-	add_custom_target(update_version ALL
-		COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/update_version.sh
-		WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-		COMMENT "Checking version.h against git HEAD"
-	)
-endif()
+# Generate build version header in binary dir so out-of-source builds never dirty the git tree
+set(XKCP_GEN_VERSION_H "${CMAKE_CURRENT_BINARY_DIR}/xkcp_version_gen.h")
+execute_process(
+	COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/update_version.sh "${XKCP_GEN_VERSION_H}"
+	WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+	OUTPUT_QUIET
+	ERROR_QUIET
+)
+add_custom_target(update_version ALL
+	COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/update_version.sh "${XKCP_GEN_VERSION_H}"
+	WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+	COMMENT "Updating generated version header"
+)
+include_directories("${CMAKE_CURRENT_BINARY_DIR}")
+add_definitions(-DXKCP_HAVE_GEN_VERSION_H)
 
 option(AUTO_INSTALL_DEPS
 	"Install missing Debian/Ubuntu packages via apt during configure"
@@ -140,6 +140,20 @@ add_test(NAME toml COMMAND test_toml)
 add_executable(test_sockbuf test_sockbuf.c xkcp_sockbuf.c debug.c)
 add_test(NAME sockbuf COMMAND test_sockbuf)
 
+add_executable(test_security
+	test_security.c
+	fec.c
+	ikcp.c
+	jwHash.c
+	xkcp_auth.c
+	xkcp_config.c
+	xkcp_util.c
+	commandline.c
+	toml.c
+	debug.c)
+target_link_libraries(test_security ${link_flag} ${libs})
+add_test(NAME security COMMAND test_security)
+
 enable_testing()
 
 add_executable(xkcp_client ${src_xkcp_client})
@@ -151,6 +165,7 @@ target_link_libraries(xkcp_server ${link_flag} ${libs})
 if(TARGET update_version)
 	add_dependencies(xkcp_client update_version)
 	add_dependencies(xkcp_server update_version)
+	add_dependencies(test_security update_version)
 endif()
 
 install(TARGETS xkcp_client xkcp_server xkcp_spy

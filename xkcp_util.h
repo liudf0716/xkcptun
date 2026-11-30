@@ -32,6 +32,9 @@
 #include <event2/buffer.h>
 #include <event2/listener.h>
 
+#include <stdint.h>
+#include <time.h>
+#include <sys/types.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 
@@ -49,10 +52,22 @@
 #define XKCP_NOP_SIGNAL		"\x00\x00\x00\x00"
 #define XKCP_NOP_SIGNAL_LEN	4
 
+#define XKCP_UNAUTH_TIMEOUT_SEC		5
+#define XKCP_UDP_MAX_SESSIONS		4096
+#define XKCP_UDP_MAX_PENDING_DNS	256
+#define XKCP_UDP_HASH_BUCKETS		2048
+#define XKCP_SERVER_MAX_PEERS		4096
+#define XKCP_SERVER_MAX_FEC_PEERS	4096
+#define XKCP_SERVER_MAX_SESSIONS	4096
+#define XKCP_SERVER_MAX_UNAUTH_SESSIONS	1024
+
 struct fec_conn;
 struct xkcp_tunnel;
 struct xkcp_manager;
 struct evdns_base;
+struct xkcp_replay_cache;
+struct udp_client_session;
+struct udp_server_session;
 
 struct xkcp_proxy_param {
 	struct event_base 	*base;
@@ -75,6 +90,7 @@ struct xkcp_task {
 	IUINT32				conv;		/* cached kcp conv, valid after free */
 	struct xkcp_tunnel	*tunnel;	/* back-pointer to owning tunnel */
 	int					handshake_done;	/* server: 1 = destination connected */
+	int					counted_unauth;	/* server: included in server_unauth_count */
 	char				target_host[256];
 	uint16_t			target_port;
 	int					socks5_state;	/* 0=none, 1=greeting, 2=request, 3=connected */
@@ -128,14 +144,26 @@ struct xkcp_tunnel {
 	iqueue_head			client_task_list;
 	int					udp_local_fd;		/* local UDP listening socket */
 	struct event		*udp_local_ev;		/* read event on local UDP socket */
-	iqueue_head			udp_client_sessions;	/* active client UDP sessions */
+	iqueue_head			udp_client_sessions;	/* active client UDP sessions (LRU) */
+	size_t				udp_client_session_count;
+	struct udp_client_session *udp_client_sa_buckets[XKCP_UDP_HASH_BUCKETS];
+	struct udp_client_session *udp_client_id_buckets[XKCP_UDP_HASH_BUCKETS];
 
 	/* Server specific */
 	jwHashTable			*server_xkcp_hash;
 	jwHashTable			*server_fec_hash;
-	iqueue_head			udp_server_sessions;	/* active server UDP sessions */
+	size_t				server_xkcp_peers;
+	size_t				server_fec_count;
+	size_t				server_session_count;
+	size_t				server_unauth_count;
+	iqueue_head			udp_server_sessions;	/* active server UDP sessions (LRU) */
+	size_t				udp_server_session_count;
+	struct udp_server_session *udp_server_buckets[XKCP_UDP_HASH_BUCKETS];
+	iqueue_head			udp_dns_ctxs;		/* in-flight async DNS contexts */
+	size_t				udp_dns_pending;	/* active in-flight evdns_getaddrinfo count */
 	IUINT32				last_cleanup;	/* last periodic cleanup tick */
 	int					(*connect_target)(struct xkcp_task *task, const char *host, uint16_t port);
+	struct xkcp_replay_cache *replay_cache;
 
 	/* Egress UDP backpressure queue */
 	struct evbuffer		*udp_pend;
@@ -207,6 +235,31 @@ void xkcp_human_bytes(uint64_t bytes, char *out, size_t outlen);
 
 /* pump KCP -> TCP for one task; returns 0 if the task was freed */
 int xkcp_forward_data(struct xkcp_task *task);
+
+/* tear down and free a task cleanly */
+int xkcp_forward_close_session(struct xkcp_task *task);
+
+uint32_t xkcp_random_u32(void);
+void xkcp_raise_nofile_limit(unsigned long target);
+
+#ifdef __linux__
+struct xkcp_bpf_map_cache {
+	int fd;
+	dev_t path_dev;
+	ino_t path_ino;
+	dev_t fd_dev;
+	ino_t fd_ino;
+	time_t last_check;
+	int using_tc_path;
+	const char *map_name;
+	uint32_t key_size;
+	uint32_t min_val_size;
+	uint32_t max_val_size;
+};
+
+int xkcp_bpf_map_lookup(struct xkcp_bpf_map_cache *m, const void *key,
+			void *val, size_t val_size);
+#endif
 
 /* tick all sessions in a task list: kcp_update + forward + idle keepalive */
 void xkcp_update_task_list(iqueue_head *task_list, const struct xkcp_param *param);

@@ -24,6 +24,7 @@
 #include <errno.h>
 
 #include <sys/socket.h>
+#include <sys/ioctl.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <syslog.h>
@@ -38,7 +39,11 @@
 #include "xkcp_config.h"
 #include "udp_proxy.h"
 #include "udp_server.h"
+#ifdef XKCP_HAVE_GEN_VERSION_H
+#include <xkcp_version_gen.h>
+#else
 #include "version.h"
+#endif
 #include "xkcp_proto.h"
 #include "debug.h"
 #include "jwHash.h"
@@ -231,7 +236,8 @@ static void get_client_json(struct bufferevent *bev, void *ctx, const char *arg)
 		int is_udp = (t->param.proto && strcmp(t->param.proto, "udp") == 0);
 		int conns = is_udp ? get_queue_size(&t->udp_client_sessions)
 				   : get_task_list_size(&t->client_task_list);
-		const char *ptype = is_udp ? "forward" : (t->param.proxy_type ? t->param.proxy_type : (t->param.target_addr ? "forward" : "redir"));
+		const char *ptype = t->param.proxy_type ? t->param.proxy_type :
+			((is_udp || t->param.target_port > 0 || t->param.target_addr) ? "forward" : "redir");
 
 		evbuffer_add_printf(output, "    {\n");
 		evbuffer_add_printf(output, "      \"name\": "); evbuffer_add_json_str(output, t->name); evbuffer_add(output, ",\n", 2);
@@ -574,11 +580,54 @@ static void process_user_cmd(struct bufferevent *bev, const char *cmd_line, void
 	}
 }
 
+#define XKCP_MON_MAX_CMD_LEN 4096
+#define XKCP_MON_MAX_CONNS   64
+
+struct mon_conn {
+	iqueue_head node;
+	struct bufferevent *bev;
+};
+
+static iqueue_head g_mon_conns = { &g_mon_conns, &g_mon_conns };
+static size_t g_mon_conn_count = 0;
+
+static void mon_free_bev(struct bufferevent *bev)
+{
+	if (!bev)
+		return;
+	iqueue_head *p, *n;
+	for (p = g_mon_conns.next, n = p->next; p != &g_mon_conns; p = n, n = p->next) {
+		struct mon_conn *mc = iqueue_entry(p, struct mon_conn, node);
+		if (mc->bev == bev) {
+			iqueue_del(&mc->node);
+			if (g_mon_conn_count > 0)
+				g_mon_conn_count--;
+			free(mc);
+			break;
+		}
+	}
+	bufferevent_free(bev);
+}
+
+void xkcp_mon_cleanup(void)
+{
+	while (!iqueue_is_empty(&g_mon_conns)) {
+		struct mon_conn *mc = iqueue_entry(g_mon_conns.next, struct mon_conn, node);
+		struct bufferevent *bev = mc->bev;
+		iqueue_del(&mc->node);
+		if (g_mon_conn_count > 0)
+			g_mon_conn_count--;
+		free(mc);
+		if (bev)
+			bufferevent_free(bev);
+	}
+}
+
 static void xkcp_mon_event_cb(struct bufferevent *bev, short what, void *ctx)
 {
 	(void)ctx;
-	if (what & (BEV_EVENT_EOF|BEV_EVENT_ERROR)) {
-		bufferevent_free(bev);
+	if (what & (BEV_EVENT_EOF | BEV_EVENT_ERROR | BEV_EVENT_TIMEOUT)) {
+		mon_free_bev(bev);
 	}
 }
 
@@ -587,27 +636,52 @@ static void xkcp_mon_write_cb(struct bufferevent *bev, void *ctx)
 	(void)ctx;
 	struct evbuffer *output = bufferevent_get_output(bev);
 	if (evbuffer_get_length(output) == 0)
-		bufferevent_free(bev);
+		mon_free_bev(bev);
 }
 
 static void xkcp_mon_read_cb(struct bufferevent *bev, void *ctx)
 {
 	struct evbuffer *input = bufferevent_get_input(bev);
-	int len = evbuffer_get_length(input);
+	size_t len = evbuffer_get_length(input);
+	int avail = 0;
+	evutil_socket_t fd = bufferevent_getfd(bev);
 
-	if (len > 0) { 
+	if (len > XKCP_MON_MAX_CMD_LEN ||
+	    (fd >= 0 && ioctl(fd, FIONREAD, &avail) == 0 && avail > 0 &&
+	     (size_t)avail > (size_t)XKCP_MON_MAX_CMD_LEN - len)) {
+		debug(LOG_WARNING,
+		      "Monitor command exceeded %d bytes (%zu buffered, %d pending), closing",
+		      XKCP_MON_MAX_CMD_LEN, len, avail);
+		mon_free_bev(bev);
+		return;
+	}
+
+	/*
+	 * Wait for more data (or 5s timeout / >4096B overflow) when receiving a
+	 * long partial chunk without a newline so chunked oversized inputs
+	 * cannot trigger command fallback on the first chunk.
+	 */
+	if (len > 256 && evbuffer_search(input, "\n", 1, NULL).pos < 0)
+		return;
+
+	if (len > 0) {
 		char *buf = malloc(len + 1);
-		if (buf) {
-			memset(buf, 0, len + 1);
-			if (evbuffer_remove(input, buf, len) > 0) {
-				/* Strip trailing newlines / spaces */
-				while (len > 0 && (buf[len - 1] == '\r' || buf[len - 1] == '\n' || buf[len - 1] == ' ')) {
-					buf[--len] = '\0';
-				}
-				process_user_cmd(bev, buf, ctx);
-			}
-			free(buf);
+		if (!buf) {
+			mon_free_bev(bev);
+			return;
 		}
+		memset(buf, 0, len + 1);
+		int n = evbuffer_remove(input, buf, len);
+		if (n > 0) {
+			size_t slen = (size_t)n;
+			buf[slen] = '\0';
+			/* Strip trailing newlines / spaces */
+			while (slen > 0 && (buf[slen - 1] == '\r' || buf[slen - 1] == '\n' || buf[slen - 1] == ' ')) {
+				buf[--slen] = '\0';
+			}
+			process_user_cmd(bev, buf, ctx);
+		}
+		free(buf);
 	}
 }
 
@@ -617,13 +691,38 @@ void xkcp_mon_accept_cb(struct evconnlistener *listener, evutil_socket_t fd,
 	(void)a; (void)slen;
 	struct bufferevent *b_in = NULL;
 	struct event_base *base = evconnlistener_get_base(listener);
-	
+	struct timeval tv = {5, 0};
+
+	while (g_mon_conn_count >= XKCP_MON_MAX_CONNS && !iqueue_is_empty(&g_mon_conns)) {
+		struct mon_conn *oldest = iqueue_entry(g_mon_conns.next, struct mon_conn, node);
+		mon_free_bev(oldest->bev);
+	}
+
+	struct mon_conn *mc = calloc(1, sizeof(*mc));
+	if (!mc) {
+		evutil_closesocket(fd);
+		return;
+	}
+
 	b_in = bufferevent_socket_new(base, fd,
 	    BEV_OPT_CLOSE_ON_FREE|BEV_OPT_DEFER_CALLBACKS);
-	assert(b_in);
-	
+	if (!b_in) {
+		debug(LOG_ERR, "bufferevent_socket_new failed in xkcp_mon_accept_cb, closing fd [%d]", fd);
+		free(mc);
+		evutil_closesocket(fd);
+		return;
+	}
+
+	mc->bev = b_in;
+	iqueue_add_tail(&mc->node, &g_mon_conns);
+	g_mon_conn_count++;
+
+	bufferevent_set_timeouts(b_in, &tv, &tv);
+#if defined(LIBEVENT_VERSION_NUMBER) && LIBEVENT_VERSION_NUMBER >= 0x02010100
+	bufferevent_set_max_single_read(b_in, XKCP_MON_MAX_CMD_LEN + 1);
+#endif
 	bufferevent_setcb(b_in, xkcp_mon_read_cb, NULL, xkcp_mon_event_cb, ptr);
-	bufferevent_enable(b_in,  EV_READ);
+	bufferevent_enable(b_in, EV_READ);
 }
 
 struct evconnlistener *set_xkcp_mon_listener(struct event_base *base, short port, void *ptr)

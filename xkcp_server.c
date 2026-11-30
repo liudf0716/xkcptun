@@ -50,6 +50,8 @@
 #include "xkcp_server.h"
 #include "xkcp_config.h"
 #include "xkcp_util.h"
+#include "xkcp_proto.h"
+#include "xkcp_auth.h"
 #include "xkcp_mon.h"
 #include "tcp_client.h"
 #include "udp_server.h"
@@ -57,15 +59,77 @@
 
 extern struct event_base *g_exit_base;
 
+static int peer_has_active_fec_refs(struct xkcp_tunnel *tunnel, const char *fkey,
+				    const struct fec_conn *f);
+static void sweep_idle_peer_fec(struct xkcp_tunnel *tunnel);
+static int evict_oldest_unauth_session(struct xkcp_tunnel *tunnel);
+
+static int evict_lru_unreferenced_fec(struct xkcp_tunnel *tunnel)
+{
+	if (!tunnel || !tunnel->server_fec_hash)
+		return 0;
+
+	jwHashTable *fec_hash = tunnel->server_fec_hash;
+	jwHashEntry **best_pp = NULL;
+	uint32_t max_idle = 0;
+
+	for (size_t b = 0; b < fec_hash->buckets; b++) {
+		jwHashEntry **pp = &fec_hash->bucket[b];
+		while (*pp) {
+			jwHashEntry *e = *pp;
+			struct fec_conn *f = e->value.ptrValue;
+			if (f && !peer_has_active_fec_refs(tunnel, e->key.strValue, f)) {
+				uint32_t idle = fec_conn_idle_ms(f);
+				if (!best_pp || idle >= max_idle) {
+					best_pp = pp;
+					max_idle = idle;
+				}
+			}
+			pp = &e->next;
+		}
+	}
+
+	if (!best_pp)
+		return 0;
+
+	jwHashEntry *victim = *best_pp;
+	*best_pp = victim->next;
+	fec_conn_free((struct fec_conn *)victim->value.ptrValue);
+	free(victim->key.strValue);
+	free(victim);
+	if (tunnel->server_fec_count > 0)
+		tunnel->server_fec_count--;
+	return 1;
+}
+
 struct fec_conn *get_peer_fec(struct xkcp_tunnel *tunnel, const char *key)
 {
 	struct fec_conn *f = NULL;
 	int cap;
 
-	if (!tunnel || !tunnel->server_fec_hash)
+	if (!tunnel || !tunnel->server_fec_hash || !key)
 		return NULL;
 	if (get_ptr_by_str(tunnel->server_fec_hash, (char *)key, (void **)&f) == HASHOK)
 		return f;
+
+	if (tunnel->server_fec_count >= XKCP_SERVER_MAX_FEC_PEERS) {
+		clean_useless_client(tunnel);
+		sweep_idle_peer_fec(tunnel);
+		while (tunnel->server_fec_count >= XKCP_SERVER_MAX_FEC_PEERS) {
+			if (evict_lru_unreferenced_fec(tunnel))
+				continue;
+			if (evict_oldest_unauth_session(tunnel)) {
+				clean_useless_client(tunnel);
+				continue;
+			}
+			break;
+		}
+		if (tunnel->server_fec_count >= XKCP_SERVER_MAX_FEC_PEERS) {
+			debug(LOG_WARNING, "[%s] server_fec_hash capacity (%d) reached, dropping peer [%s]",
+			      tunnel->name, XKCP_SERVER_MAX_FEC_PEERS, key);
+			return NULL;
+		}
+	}
 
 	cap = tunnel->param.mtu > 0 ? tunnel->param.mtu : 1350;
 	if (cap < 4096)
@@ -80,6 +144,7 @@ struct fec_conn *get_peer_fec(struct xkcp_tunnel *tunnel, const char *key)
 		fec_conn_free(f);
 		return NULL;
 	}
+	tunnel->server_fec_count++;
 	return f;
 }
 
@@ -114,7 +179,10 @@ void xkcp_server_drop_peer_fec(struct xkcp_tunnel *tunnel, const char *key)
 		return;
 	if (peer_has_active_fec_refs(tunnel, key, f))
 		return;
-	del_by_str(tunnel->server_fec_hash, (char *)key);
+	if (del_by_str(tunnel->server_fec_hash, (char *)key) == HASHDELETED) {
+		if (tunnel->server_fec_count > 0)
+			tunnel->server_fec_count--;
+	}
 	fec_conn_free(f);
 }
 
@@ -131,6 +199,8 @@ void clean_useless_client(struct xkcp_tunnel *tunnel)
 			if (list && iqueue_is_empty(list)) {
 				*pp = e->next;
 				free(list);
+				if (tunnel->server_xkcp_peers > 0)
+					tunnel->server_xkcp_peers--;
 				xkcp_server_drop_peer_fec(tunnel, e->key.strValue);
 				free(e->key.strValue);
 				free(e);
@@ -162,11 +232,47 @@ static void sweep_idle_peer_fec(struct xkcp_tunnel *tunnel)
 				fec_conn_free(f);
 				free(e->key.strValue);
 				free(e);
+				if (tunnel->server_fec_count > 0)
+					tunnel->server_fec_count--;
 				continue;
 			}
 			pp = &e->next;
 		}
 	}
+}
+
+static int evict_oldest_unauth_session(struct xkcp_tunnel *tunnel)
+{
+	if (!tunnel || !tunnel->server_xkcp_hash)
+		return 0;
+
+	jwHashTable *table = tunnel->server_xkcp_hash;
+	struct xkcp_task *oldest = NULL;
+	IUINT32 now = iclock();
+	IINT32 max_age = -1;
+
+	for (size_t b = 0; b < table->buckets; b++) {
+		for (jwHashEntry *e = table->bucket[b]; e; e = e->next) {
+			iqueue_head *list = (iqueue_head *)e->value.ptrValue;
+			if (!list) continue;
+			struct xkcp_task *t;
+			iqueue_foreach(t, list, xkcp_task_type, head) {
+				if (t->user_owned && !t->handshake_done) {
+					IINT32 age = _itimediff(now, t->last_active);
+					if (!oldest || age > max_age) {
+						oldest = t;
+						max_age = age;
+					}
+				}
+			}
+		}
+	}
+
+	if (!oldest)
+		return 0;
+
+	xkcp_forward_close_session(oldest);
+	return 1;
 }
 
 /* per-tunnel tick: update/keepalive/forward every session, then reap timeouts */
@@ -231,6 +337,8 @@ static struct xkcp_task *create_new_server_session(struct xkcp_tunnel *tunnel, c
 		return NULL;
 	}
 	xkcp_set_tunnel_config_param(kcp_server, &tunnel->param);
+	/* Restrict pre-handshake receive window until auth succeeds */
+	ikcp_wndsize(kcp_server, -1, 2);
 
 	if (tunnel->param.fec) {
 		char fkey[32];
@@ -277,7 +385,12 @@ static void server_handle_packet(struct xkcp_tunnel *tunnel, const int xkcpfd,
 				 struct event_base *base, char *buf, int nrecv,
 				 struct sockaddr_in *from, int from_len)
 {
-	if (nrecv >= 8 && buf[0] == XKCP_UDP_MAGIC_0 && buf[1] == XKCP_UDP_MAGIC_1) {
+	if (nrecv >= (int)sizeof(struct xkcp_udp_req_hdr) &&
+	    (uint8_t)buf[0] == XKCP_UDP_MAGIC_0 &&
+	    (uint8_t)buf[1] == XKCP_UDP_MAGIC_1 &&
+	    ((uint8_t)buf[2] == XKCP_UDP_VER_V2 ||
+	     ((uint8_t)buf[2] == XKCP_UDP_VER && tunnel->param.allow_legacy_udp)) &&
+	    (uint8_t)buf[3] == XKCP_UDP_CMD_REQ) {
 		udp_server_handle_packet(tunnel, xkcpfd, base, buf, nrecv, from, from_len);
 		return;
 	}
@@ -296,26 +409,80 @@ static void server_handle_packet(struct xkcp_tunnel *tunnel, const int xkcpfd,
 		if (cmd != IKCP_CMD_PUSH || sn != 0)
 			return;
 
+		int max_pre = (tunnel->param.mtu > 1500) ? (tunnel->param.mtu + 64) : 2048;
+		if (nrecv > max_pre)
+			return;
+
+		while (tunnel->server_unauth_count >= XKCP_SERVER_MAX_UNAUTH_SESSIONS ||
+		       tunnel->server_session_count >= XKCP_SERVER_MAX_SESSIONS) {
+			if (!evict_oldest_unauth_session(tunnel))
+				break;
+		}
+		if (tunnel->server_session_count >= XKCP_SERVER_MAX_SESSIONS)
+			return;
+
 		char ipstr[32];
 		snprintf(ipstr, sizeof(ipstr), "%u:%u",
 			 ntohl(from->sin_addr.s_addr), ntohs(from->sin_port));
 
 		iqueue_head *task_list = NULL;
 		if (get_ptr_by_str(tunnel->server_xkcp_hash, ipstr, (void **)&task_list) != HASHOK || !task_list) {
+			if (tunnel->server_xkcp_peers >= XKCP_SERVER_MAX_PEERS) {
+				clean_useless_client(tunnel);
+				if (tunnel->server_xkcp_peers >= XKCP_SERVER_MAX_PEERS) {
+					evict_oldest_unauth_session(tunnel);
+					clean_useless_client(tunnel);
+				}
+				if (tunnel->server_xkcp_peers >= XKCP_SERVER_MAX_PEERS)
+					return;
+			}
 			task_list = malloc(sizeof(iqueue_head));
-			assert(task_list);
+			if (!task_list)
+				return;
 			iqueue_init(task_list);
-			add_ptr_by_str(tunnel->server_xkcp_hash, ipstr, task_list);
+			if (add_ptr_by_str(tunnel->server_xkcp_hash, ipstr, task_list) != HASHOK) {
+				free(task_list);
+				return;
+			}
+			tunnel->server_xkcp_peers++;
 		}
 		task = create_new_server_session(tunnel, xkcpfd, base, from, from_len, conv, task_list);
 		if (!task) return;
 	}
 
 	if (task->kcp) {
-		task->last_recv = iclock();
-		if (ikcp_input(task->kcp, buf, nrecv) < 0)
-			debug(LOG_INFO, "[%s] conv [%u] ikcp_input failed", tunnel->name, conv);
-		xkcp_forward_data(task);
+		if (!task->handshake_done) {
+			int max_pre = (tunnel->param.mtu > 1500) ? (tunnel->param.mtu + 64) : 2048;
+			if (nrecv > max_pre)
+				return;
+			if (ikcp_input(task->kcp, buf, nrecv) < 0) {
+				debug(LOG_INFO, "[%s] conv [%u] ikcp_input failed", tunnel->name, conv);
+				return;
+			}
+			if (!tunnel->param.allow_legacy_unauth) {
+				IUINT32 head_frg = 0, head_len = 0;
+				if (ikcp_rcv_head_info(task->kcp, &head_frg, &head_len) == 0 &&
+				    (head_frg > 0 || head_len > XKCP_MAX_HDR_LEN)) {
+					xkcp_forward_close_session(task);
+					return;
+				}
+			}
+			if (!xkcp_forward_data(task))
+				return;
+			if (!task->handshake_done) {
+				int max_qbytes = tunnel->param.allow_legacy_unauth ? 4096 : XKCP_MAX_HDR_LEN;
+				if (ikcp_rcvbuf_count(task->kcp) > 2 ||
+				    ikcp_rcv_queued_bytes(task->kcp) > max_qbytes) {
+					xkcp_forward_close_session(task);
+					return;
+				}
+			}
+		} else {
+			task->last_recv = iclock();
+			if (ikcp_input(task->kcp, buf, nrecv) < 0)
+				debug(LOG_INFO, "[%s] conv [%u] ikcp_input failed", tunnel->name, conv);
+			xkcp_forward_data(task);
+		}
 	}
 }
 
@@ -350,8 +517,17 @@ static void xkcp_server_rcv_cb(const int sock, short int which, void *arg)
 				 (struct sockaddr *)&from, &from_len);
 		if (nrecv <= 0)
 			break;
+		if (from_len < (socklen_t)sizeof(from) || from.sin_family != AF_INET)
+			continue;
 
 		if (tunnel->param.fec) {
+			int cap = tunnel->param.mtu > 0 ? tunnel->param.mtu : 1350;
+			if (cap < 4096)
+				cap = 4096;
+			if (fec_validate_hdr(buf, nrecv, tunnel->param.data_shard,
+					     tunnel->param.parity_shard, cap) < 0)
+				continue;
+
 			char fkey[32];
 			snprintf(fkey, sizeof(fkey), "%u:%u",
 				 ntohl(from.sin_addr.s_addr), ntohs(from.sin_port));
@@ -365,8 +541,8 @@ static void xkcp_server_rcv_cb(const int sock, short int which, void *arg)
 					.from_len = (int)from_len
 				};
 				fec_conn_decode(f, buf, nrecv, fec_server_deliver_pkt, &ctx);
-				continue;
 			}
+			continue;
 		}
 
 		server_handle_packet(tunnel, sock, tunnel->base, buf, nrecv, &from, (int)from_len);
@@ -443,6 +619,8 @@ int server_main_loop(void)
 	struct xkcp_manager mgr;
 	struct xkcp_config *cfg = xkcp_get_config();
 
+	xkcp_raise_nofile_limit(65535);
+
 	base = event_base_new();
 	if (!base) {
 		debug(LOG_ERR, "event_base_new() failed");
@@ -466,18 +644,32 @@ int server_main_loop(void)
 		if (!tunnel) continue;
 
 		snprintf(tunnel->name, sizeof(tunnel->name), "%s", p->name ? p->name : "default");
-		tunnel->param = *p;
+		xkcp_param_clone(&tunnel->param, p);
 		tunnel->base = base;
 		tunnel->mgr = &mgr;
+		tunnel->xkcp_fd = -1;
+		tunnel->udp_local_fd = -1;
 		tunnel->server_xkcp_hash = create_hash(1024);
 		tunnel->server_fec_hash = create_hash(1024);
+		tunnel->replay_cache = xkcp_replay_cache_new();
 		tunnel->connect_target = xkcp_server_connect_target;
 		init_server_udp(tunnel);
+
+		if (!tunnel->server_xkcp_hash || !tunnel->server_fec_hash || !tunnel->replay_cache) {
+			delete_hash(tunnel->server_fec_hash, (void *)fec_conn_free, HASHSTRING, HASHPTR);
+			delete_hash(tunnel->server_xkcp_hash, (void *)task_list_free, HASHSTRING, HASHPTR);
+			xkcp_replay_cache_free(tunnel->replay_cache);
+			xkcp_param_free(&tunnel->param);
+			free(tunnel);
+			continue;
+		}
 
 		tunnel->xkcp_fd = set_xkcp_listener(tunnel);
 		if (tunnel->xkcp_fd < 0) {
 			delete_hash(tunnel->server_fec_hash, (void *)fec_conn_free, HASHSTRING, HASHPTR);
 			delete_hash(tunnel->server_xkcp_hash, (void *)task_list_free, HASHSTRING, HASHPTR);
+			xkcp_replay_cache_free(tunnel->replay_cache);
+			xkcp_param_free(&tunnel->param);
 			free(tunnel);
 			continue;
 		}
@@ -505,7 +697,7 @@ int server_main_loop(void)
 
 	mgr.dns_base = evdns_base_new(base, 1);
 	if (!mgr.dns_base)
-		debug(LOG_WARNING, "evdns_base_new failed, domain targets resolve synchronously");
+		debug(LOG_WARNING, "evdns_base_new failed, async DNS unavailable");
 
 	xkcp_setup_signals(base);
 
@@ -516,11 +708,11 @@ int server_main_loop(void)
 
 	/* Cleanup */
 	xkcp_cleanup_signals();
-	xkcp_cleanup_udp_queue();
-	if (mgr.mon_listener)
+	if (mgr.mon_listener) {
 		evconnlistener_free(mgr.mon_listener);
-	if (mgr.dns_base)
-		evdns_base_free(mgr.dns_base, 0);
+		mgr.mon_listener = NULL;
+	}
+	xkcp_mon_cleanup();
 
 	iqueue_head *p, *n;
 	for (p = mgr.tunnel_list.next, n = p->next; p != &mgr.tunnel_list; p = n, n = p->next) {
@@ -529,18 +721,39 @@ int server_main_loop(void)
 		if (t->xkcp_event) {
 			event_del(t->xkcp_event);
 			event_free(t->xkcp_event);
+			t->xkcp_event = NULL;
 		}
 		if (t->udp_wev) {
 			event_del(t->udp_wev);
 			event_free(t->udp_wev);
+			t->udp_wev = NULL;
 		}
-		if (t->udp_pend)
+		if (t->udp_pend) {
 			evbuffer_free(t->udp_pend);
-		if (t->xkcp_fd >= 0)
+			t->udp_pend = NULL;
+		}
+		if (t->xkcp_fd >= 0) {
 			close(t->xkcp_fd);
+			t->xkcp_fd = -1;
+		}
 		delete_hash(t->server_xkcp_hash, (void *)task_list_free, HASHSTRING, HASHPTR);
+		t->server_xkcp_hash = NULL;
+		udp_server_close_sessions(t);
+	}
+
+	if (mgr.dns_base) {
+		evdns_base_free(mgr.dns_base, 1);
+		mgr.dns_base = NULL;
+	}
+	xkcp_cleanup_udp_queue();
+	event_base_loop(base, EVLOOP_NONBLOCK);
+
+	for (p = mgr.tunnel_list.next, n = p->next; p != &mgr.tunnel_list; p = n, n = p->next) {
+		struct xkcp_tunnel *t = iqueue_entry(p, struct xkcp_tunnel, node);
 		udp_server_cleanup(t);
 		delete_hash(t->server_fec_hash, (void *)fec_conn_free, HASHSTRING, HASHPTR);
+		xkcp_replay_cache_free(t->replay_cache);
+		xkcp_param_free(&t->param);
 		iqueue_del(&t->node);
 		free(t);
 	}

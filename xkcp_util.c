@@ -29,12 +29,18 @@
 
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/stat.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <net/if.h>
+#ifdef __linux__
+#include <linux/bpf.h>
+#include <sys/syscall.h>
+#endif
 
 #include <event2/event.h>
 #include <event2/bufferevent.h>
@@ -84,7 +90,9 @@ char *get_iface_ip(const char *ifname)
 {
 	struct in_addr in;
 
-	if (!ifname || strlen(ifname) == 0 || strcasecmp(ifname, "any") == 0) {
+	if (!ifname || ifname[0] == '\0' ||
+	    strcasecmp(ifname, "any") == 0 ||
+	    strcmp(ifname, "0.0.0.0") == 0) {
 		return strdup("0.0.0.0");
 	}
 
@@ -99,10 +107,15 @@ char *get_iface_ip(const char *ifname)
 	int sockd;
 	u_int32_t ip;
 
+	if (strlen(ifname) >= sizeof(if_data.ifr_name)) {
+		debug(LOG_ERR, "interface name [%s] too long", ifname);
+		return NULL;
+	}
+
 	/* Create a socket */
 	if ((sockd = socket(AF_INET, SOCK_DGRAM, 0)) < 0) {
 		debug(LOG_ERR, "socket(): %s", strerror(errno));
-		return strdup("0.0.0.0");
+		return NULL;
 	}
 
 	/* Get IP of internal interface */
@@ -111,10 +124,10 @@ char *get_iface_ip(const char *ifname)
 
 	/* Get the IP address */
 	if (ioctl(sockd, SIOCGIFADDR, &if_data) < 0) {
-		debug(LOG_WARNING, "ioctl(): SIOCGIFADDR for [%s] failed (%s), fallback to 0.0.0.0",
+		debug(LOG_ERR, "ioctl(): SIOCGIFADDR for [%s] failed (%s)",
 		      ifname, strerror(errno));
 		close(sockd);
-		return strdup("0.0.0.0");
+		return NULL;
 	}
 	memcpy((void *)&ip, (void *)&if_data.ifr_addr.sa_data + 2, 4);
 	in.s_addr = ip;
@@ -126,10 +139,181 @@ char *get_iface_ip(const char *ifname)
 
 	if (ip_str) free(ip_str);
 #else
-	debug(LOG_WARNING, "SIOCGIFADDR not supported for [%s], fallback to 0.0.0.0", ifname);
+	debug(LOG_ERR, "SIOCGIFADDR not supported for [%s]", ifname);
 #endif
-	return strdup("0.0.0.0");
+	return NULL;
 }
+
+uint32_t xkcp_random_u32(void)
+{
+	return xkcp_auth_nonce32();
+}
+
+void xkcp_raise_nofile_limit(unsigned long target)
+{
+	struct rlimit rl;
+	if (getrlimit(RLIMIT_NOFILE, &rl) != 0)
+		return;
+	if (rl.rlim_cur >= (rlim_t)target)
+		return;
+
+	struct rlimit want = rl;
+	if (want.rlim_max < (rlim_t)target)
+		want.rlim_max = (rlim_t)target;
+	want.rlim_cur = (rlim_t)target;
+	if (setrlimit(RLIMIT_NOFILE, &want) == 0)
+		return;
+
+	/* Unprivileged fallback: raise soft limit up to existing hard limit */
+	if (rl.rlim_max > rl.rlim_cur) {
+		want.rlim_cur = (rl.rlim_max > (rlim_t)target) ? (rlim_t)target : rl.rlim_max;
+		want.rlim_max = rl.rlim_max;
+		setrlimit(RLIMIT_NOFILE, &want);
+	}
+}
+
+#ifdef __linux__
+static int bpf_open_verified(struct xkcp_bpf_map_cache *m, const char *path, int is_tc)
+{
+	struct stat pst, fst;
+	if (stat(path, &pst) < 0)
+		return -1;
+
+	union bpf_attr attr;
+	memset(&attr, 0, sizeof(attr));
+	attr.pathname = (uint64_t)(uintptr_t)path;
+	int fd = (int)syscall(__NR_bpf, BPF_OBJ_GET, &attr, sizeof(attr));
+	if (fd < 0)
+		return -1;
+
+	int flags = fcntl(fd, F_GETFD);
+	if (flags >= 0)
+		fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+
+	struct bpf_map_info info;
+	memset(&info, 0, sizeof(info));
+	memset(&attr, 0, sizeof(attr));
+	attr.info.bpf_fd = (uint32_t)fd;
+	attr.info.info_len = sizeof(info);
+	attr.info.info = (uint64_t)(uintptr_t)&info;
+	int info_rc = (int)syscall(__NR_bpf, BPF_OBJ_GET_INFO_BY_FD, &attr, sizeof(attr));
+	if (info_rc < 0 ||
+	    info.key_size != m->key_size ||
+	    info.value_size < m->min_val_size ||
+	    info.value_size > m->max_val_size) {
+		debug(LOG_WARNING, "BPF map [%s] info mismatch (key=%u/%u val=%u/[%u..%u]): %s",
+		      path, info.key_size, m->key_size, info.value_size,
+		      m->min_val_size, m->max_val_size,
+		      info_rc < 0 ? strerror(errno) : "size validation failed");
+		close(fd);
+		return -1;
+	}
+
+	if (fstat(fd, &fst) < 0) {
+		close(fd);
+		return -1;
+	}
+
+	m->fd = fd;
+	m->path_dev = pst.st_dev;
+	m->path_ino = pst.st_ino;
+	m->fd_dev = fst.st_dev;
+	m->fd_ino = fst.st_ino;
+	m->using_tc_path = is_tc;
+	m->last_check = time(NULL);
+	return 0;
+}
+
+static void bpf_close_cache(struct xkcp_bpf_map_cache *m)
+{
+	if (m->fd >= 0) {
+		close(m->fd);
+		m->fd = -1;
+	}
+	m->path_dev = 0;
+	m->path_ino = 0;
+	m->fd_dev = 0;
+	m->fd_ino = 0;
+	m->using_tc_path = 0;
+}
+
+static int bpf_cache_needs_reopen(struct xkcp_bpf_map_cache *m, const char *tc_path, const char *root_path)
+{
+	struct stat pst, fst;
+	if (m->fd < 0)
+		return 1;
+
+	/* If currently using fallback root path, check if tc path appeared */
+	if (!m->using_tc_path && stat(tc_path, &pst) == 0)
+		return 1;
+
+	const char *active_path = m->using_tc_path ? tc_path : root_path;
+	if (stat(active_path, &pst) < 0 ||
+	    pst.st_dev != m->path_dev || pst.st_ino != m->path_ino)
+		return 1;
+
+	if (fstat(m->fd, &fst) < 0 ||
+	    fst.st_dev != m->fd_dev || fst.st_ino != m->fd_ino)
+		return 1;
+
+	return 0;
+}
+
+static int bpf_ensure_open(struct xkcp_bpf_map_cache *m, const char *tc_path, const char *root_path)
+{
+	if (bpf_open_verified(m, tc_path, 1) == 0)
+		return 0;
+	if (bpf_open_verified(m, root_path, 0) == 0)
+		return 0;
+	return -1;
+}
+
+int xkcp_bpf_map_lookup(struct xkcp_bpf_map_cache *m, const void *key,
+			void *val, size_t val_size)
+{
+	char tc_path[256];
+	char root_path[256];
+
+	if (!m || !m->map_name || !key || !val || val_size < m->max_val_size)
+		return -1;
+
+	snprintf(tc_path, sizeof(tc_path), "/sys/fs/bpf/tc/globals/%s", m->map_name);
+	snprintf(root_path, sizeof(root_path), "/sys/fs/bpf/%s", m->map_name);
+
+	time_t now = time(NULL);
+	if (m->fd >= 0 && now != m->last_check) {
+		m->last_check = now;
+		if (bpf_cache_needs_reopen(m, tc_path, root_path))
+			bpf_close_cache(m);
+	}
+
+	if (m->fd < 0) {
+		if (bpf_ensure_open(m, tc_path, root_path) < 0)
+			return -1;
+	}
+
+	for (int attempt = 0; attempt < 2; attempt++) {
+		union bpf_attr lookup_attr;
+		memset(val, 0, val_size);
+		memset(&lookup_attr, 0, sizeof(lookup_attr));
+		lookup_attr.map_fd = (uint32_t)m->fd;
+		lookup_attr.key = (uint64_t)(uintptr_t)key;
+		lookup_attr.value = (uint64_t)(uintptr_t)val;
+
+		if (syscall(__NR_bpf, BPF_MAP_LOOKUP_ELEM, &lookup_attr, sizeof(lookup_attr)) == 0)
+			return 0;
+
+		if (attempt == 0 &&
+		    (errno == EBADF || bpf_cache_needs_reopen(m, tc_path, root_path))) {
+			bpf_close_cache(m);
+			if (bpf_ensure_open(m, tc_path, root_path) == 0)
+				continue;
+		}
+		break;
+	}
+	return -1;
+}
+#endif
 
 static void
 __list_add(iqueue_head *entry,
@@ -170,23 +354,47 @@ add_task_tail(struct xkcp_task *task, iqueue_head *head) {
 
 	__list_add(entry, head->prev, head);
 
+	if (task->user_owned && task->tunnel) {
+		task->tunnel->server_session_count++;
+		if (!task->handshake_done) {
+			task->counted_unauth = 1;
+			task->tunnel->server_unauth_count++;
+		}
+	}
+
 	if (!task->kcp)
 		return;
 	task->conv = task->kcp->conv;
 	if (!conv_hash)
 		conv_hash = create_hash(1024);
-	char key[64];
-	conv_build_key(key, sizeof(key), task->conv,
-		       task->user_owned ? task->sockaddr : NULL,
-		       task->tunnel);
-	add_ptr_by_str(conv_hash, key, task);
+	if (conv_hash) {
+		char key[64];
+		conv_build_key(key, sizeof(key), task->conv,
+			       task->user_owned ? task->sockaddr : NULL,
+			       task->tunnel);
+		add_ptr_by_str(conv_hash, key, task);
+	}
 }
 
 void
 del_task(struct xkcp_task *task) {
 	iqueue_head *entry = &task->head;
 
-	__list_del(entry->prev, entry->next);
+	if (entry->prev && entry->next) {
+		__list_del(entry->prev, entry->next);
+		entry->prev = NULL;
+		entry->next = NULL;
+	}
+
+	if (task->user_owned && task->tunnel) {
+		if (task->tunnel->server_session_count > 0)
+			task->tunnel->server_session_count--;
+		if (task->counted_unauth) {
+			if (task->tunnel->server_unauth_count > 0)
+				task->tunnel->server_unauth_count--;
+			task->counted_unauth = 0;
+		}
+	}
 
 	if (task->pending_buf) {
 		evbuffer_free(task->pending_buf);
@@ -330,6 +538,11 @@ void xkcp_enqueue_udp_at(evutil_socket_t fd, const struct sockaddr_in *sa,
 		*p_pend = evbuffer_new();
 		if (!*p_pend) return;
 		*p_wev = event_new(base, fd, EV_WRITE|EV_PERSIST, udp_pend_drain_cb, tunnel);
+		if (!*p_wev) {
+			evbuffer_free(*p_pend);
+			*p_pend = NULL;
+			return;
+		}
 	}
 
 	if (evbuffer_get_length(*p_pend) > UDP_PEND_MAX)
@@ -656,7 +869,7 @@ void xkcp_bev_close_graceful(struct bufferevent *bev)
 
 /* tear a session down: notify peer, unlink and release everything.
  * used for handshake/auth rejects where no TCP payload is pending. */
-static int forward_close_session(struct xkcp_task *task)
+int xkcp_forward_close_session(struct xkcp_task *task)
 {
 	del_task(task);
 	if (task->bev) {
@@ -679,13 +892,52 @@ static int forward_close_session(struct xkcp_task *task)
 	return 0;
 }
 
+static int task_write_or_queue(struct xkcp_task *task, const void *data, size_t len)
+{
+	if (len == 0)
+		return 0;
+
+	if (task->bev &&
+	    (!task->user_owned ||
+	     task->egress_state == XKCP_EGRESS_DIRECT ||
+	     task->egress_state == XKCP_EGRESS_READY)) {
+		if (evbuffer_add(bufferevent_get_output(task->bev), data, len) != 0)
+			return -1;
+	} else {
+		if (!task->pending_buf) {
+			task->pending_buf = evbuffer_new();
+			if (!task->pending_buf)
+				return -1;
+		}
+		if (evbuffer_add(task->pending_buf, data, len) != 0)
+			return -1;
+	}
+
+	task->bytes_out += len;
+	if (task->tunnel)
+		task->tunnel->bytes_out += len;
+	return 0;
+}
+
+static void task_mark_handshake_done(struct xkcp_task *task)
+{
+	task->handshake_done = 1;
+	if (task->counted_unauth && task->tunnel) {
+		if (task->tunnel->server_unauth_count > 0)
+			task->tunnel->server_unauth_count--;
+		task->counted_unauth = 0;
+	}
+	if (task->kcp && task->tunnel && task->tunnel->param.rcvwnd > 0)
+		ikcp_wndsize(task->kcp, -1, task->tunnel->param.rcvwnd);
+}
+
 int xkcp_forward_data(struct xkcp_task *task)
 {
 	char sbuf[OBUF_SIZE];
 
-	if (task->bev &&
-	    evbuffer_get_length(bufferevent_get_output(task->bev)) >
-	    XKCP_TCP_OUTBUF_LIMIT)
+	size_t out_len = task->bev ? evbuffer_get_length(bufferevent_get_output(task->bev)) : 0;
+	size_t pend_len = task->pending_buf ? evbuffer_get_length(task->pending_buf) : 0;
+	if (out_len > XKCP_TCP_OUTBUF_LIMIT || pend_len > XKCP_TCP_OUTBUF_LIMIT - out_len)
 		return 1;
 
 	while (1) {
@@ -711,9 +963,6 @@ int xkcp_forward_data(struct xkcp_task *task)
 			break;
 		}
 
-		/* any in-band message (data or ACK) counts as peer activity */
-		task->last_active = task->last_recv = iclock();
-
 		if (nrecv == XKCP_CLOSE_SIGNAL_LEN &&
 			memcmp(obuf, XKCP_CLOSE_SIGNAL, XKCP_CLOSE_SIGNAL_LEN) == 0) {
 			debug(LOG_INFO, "conv [%u] received close signal, closing tcp connection", task->conv);
@@ -738,6 +987,11 @@ int xkcp_forward_data(struct xkcp_task *task)
 		if (nrecv == XKCP_NOP_SIGNAL_LEN &&
 			memcmp(obuf, XKCP_NOP_SIGNAL, XKCP_NOP_SIGNAL_LEN) == 0) {
 			free(heapbuf);
+			if (task->user_owned && !task->handshake_done) {
+				/* Ignore pre-handshake NOP so unauth sessions expire on TTL */
+				continue;
+			}
+			task->last_active = task->last_recv = iclock();
 			continue;
 		}
 
@@ -752,48 +1006,77 @@ int xkcp_forward_data(struct xkcp_task *task)
 					sizeof(target_host), &target_port, &ver, &ts, &token);
 			int (*conn_fn)(struct xkcp_task *, const char *, uint16_t) =
 				task->tunnel ? task->tunnel->connect_target : NULL;
+			const char *key = (task->tunnel && task->tunnel->param.key) ?
+				task->tunnel->param.key : xkcp_get_param()->key;
+			int allow_legacy = task->tunnel ?
+				task->tunnel->param.allow_legacy_unauth :
+				xkcp_get_param()->allow_legacy_unauth;
 
 			if (hdr_len > 0 && ver >= XKCP_PROTO_VER_2) {
-				const char *key = (task->tunnel && task->tunnel->param.key) ?
-					task->tunnel->param.key : xkcp_get_param()->key;
-				uint32_t now_sec = (uint32_t)(iclock64() / 1000);
+				uint32_t now_sec = (uint32_t)time(NULL);
+				struct xkcp_replay_cache *rc = task->tunnel ? task->tunnel->replay_cache : NULL;
 
-				task->handshake_done = 1;
-				if (xkcp_auth_verify(key, task->conv, target_host, target_port,
-						     ts, token, now_sec) < 0) {
-					debug(LOG_WARNING, "[%s] conv [%u] authentication failed for target [%s]:[%u]",
+				if (xkcp_auth_verify_replay_ex(rc, key, task->conv, target_host,
+							       target_port, ts, token, now_sec, 1) < 0) {
+					debug(LOG_WARNING, "[%s] conv [%u] authentication/replay failed for target [%s]:[%u]",
 					      task->tunnel ? task->tunnel->name : "server",
 					      task->conv, target_host, target_port);
 					free(heapbuf);
-					return forward_close_session(task);
+					return xkcp_forward_close_session(task);
 				}
+
+				if (target_port == 0) {
+					const char *fb_host = task->tunnel && task->tunnel->param.remote_addr &&
+							      task->tunnel->param.remote_addr[0] ?
+							      task->tunnel->param.remote_addr : NULL;
+					uint16_t fb_port = task->tunnel ?
+							   (uint16_t)task->tunnel->param.remote_port : 0;
+					if (!fb_host || fb_port == 0) {
+						debug(LOG_WARNING, "[%s] conv [%u] authenticated static header but no static backend configured, dropping",
+						      task->tunnel ? task->tunnel->name : "server", task->conv);
+						free(heapbuf);
+						return xkcp_forward_close_session(task);
+					}
+					snprintf(target_host, sizeof(target_host), "%s", fb_host);
+					target_port = fb_port;
+				}
+
+				task_mark_handshake_done(task);
 				snprintf(task->target_host, sizeof(task->target_host), "%s", target_host);
 				task->target_port = target_port;
 				if (!conn_fn || conn_fn(task, target_host, target_port) < 0) {
-					debug(LOG_ERR, "[%s] conv [%u] connect to dynamic target [%s]:[%u] failed",
+					debug(LOG_ERR, "[%s] conv [%u] connect to target [%s]:[%u] failed",
 					      task->tunnel ? task->tunnel->name : "server", task->conv, target_host, target_port);
 					free(heapbuf);
-					return forward_close_session(task);
+					return xkcp_forward_close_session(task);
 				}
-				if (nrecv > hdr_len && task->bev) {
-					int pld = nrecv - hdr_len;
-					if (task->egress_state == XKCP_EGRESS_DIRECT || task->egress_state == XKCP_EGRESS_READY) {
-						evbuffer_add(bufferevent_get_output(task->bev), obuf + hdr_len, pld);
-					} else {
-						if (!task->pending_buf) task->pending_buf = evbuffer_new();
-						evbuffer_add(task->pending_buf, obuf + hdr_len, pld);
-					}
-					task->bytes_out += pld;
-					if (task->tunnel) task->tunnel->bytes_out += pld;
+				if (nrecv > hdr_len &&
+				    task_write_or_queue(task, obuf + hdr_len, (size_t)(nrecv - hdr_len)) < 0) {
+					free(heapbuf);
+					return xkcp_forward_close_session(task);
 				}
-			} else if (hdr_len != 0) {
-				debug(LOG_WARNING, "[%s] conv [%u] invalid or unauthenticated dynamic header (%d) rejected",
-				      task->tunnel ? task->tunnel->name : "server", task->conv, hdr_len);
+			} else if (hdr_len > 0 && ver == XKCP_PROTO_VER_1 && allow_legacy) {
+				task_mark_handshake_done(task);
+				snprintf(task->target_host, sizeof(task->target_host), "%s", target_host);
+				task->target_port = target_port;
+				if (!conn_fn || conn_fn(task, target_host, target_port) < 0) {
+					debug(LOG_ERR, "[%s] conv [%u] connect to legacy v1 target [%s]:[%u] failed",
+					      task->tunnel ? task->tunnel->name : "server", task->conv, target_host, target_port);
+					free(heapbuf);
+					return xkcp_forward_close_session(task);
+				}
+				if (nrecv > hdr_len &&
+				    task_write_or_queue(task, obuf + hdr_len, (size_t)(nrecv - hdr_len)) < 0) {
+					free(heapbuf);
+					return xkcp_forward_close_session(task);
+				}
+			} else if (hdr_len != 0 || !allow_legacy) {
+				debug(LOG_WARNING, "[%s] conv [%u] invalid or unauthenticated header (%d, ver=%u, legacy=%d) rejected",
+				      task->tunnel ? task->tunnel->name : "server", task->conv, hdr_len, ver, allow_legacy);
 				free(heapbuf);
-				return forward_close_session(task);
+				return xkcp_forward_close_session(task);
 			} else {
-				/* Fallback to the tunnel's static backend, if any */
-				task->handshake_done = 1;
+				/* Explicit allow_legacy_unauth fallback to the tunnel's static backend */
 				const char *fb_host = task->tunnel && task->tunnel->param.remote_addr &&
 				                      task->tunnel->param.remote_addr[0] ?
 						      task->tunnel->param.remote_addr : NULL;
@@ -804,48 +1087,34 @@ int xkcp_forward_data(struct xkcp_task *task)
 					debug(LOG_WARNING, "[%s] conv [%u] no dynamic header and no static backend, dropping",
 					      task->tunnel ? task->tunnel->name : "server", task->conv);
 					free(heapbuf);
-					return forward_close_session(task);
+					return xkcp_forward_close_session(task);
 				}
+				task_mark_handshake_done(task);
 				snprintf(task->target_host, sizeof(task->target_host), "%s", fb_host);
 				task->target_port = fb_port;
 				if (!conn_fn || conn_fn(task, fb_host, fb_port) < 0) {
 					debug(LOG_ERR, "[%s] conv [%u] connect to fallback target [%s]:[%u] failed",
 					      task->tunnel ? task->tunnel->name : "server", task->conv, fb_host, fb_port);
 					free(heapbuf);
-					return forward_close_session(task);
+					return xkcp_forward_close_session(task);
 				}
-				if (task->bev) {
-					if (task->egress_state == XKCP_EGRESS_DIRECT || task->egress_state == XKCP_EGRESS_READY) {
-						evbuffer_add(bufferevent_get_output(task->bev), obuf, nrecv);
-					} else {
-						if (!task->pending_buf) task->pending_buf = evbuffer_new();
-						evbuffer_add(task->pending_buf, obuf, nrecv);
-					}
-					task->bytes_out += nrecv;
-					if (task->tunnel) task->tunnel->bytes_out += nrecv;
+				if (task_write_or_queue(task, obuf, (size_t)nrecv) < 0) {
+					free(heapbuf);
+					return xkcp_forward_close_session(task);
 				}
 			}
 			free(heapbuf);
-			task->last_keepalive = task->last_active = iclock();
+			task->last_keepalive = task->last_active = task->last_recv = iclock();
 			continue;
 		}
 
-		if (task->bev) {
-			if (!task->user_owned ||
-			    task->egress_state == XKCP_EGRESS_DIRECT ||
-			    task->egress_state == XKCP_EGRESS_READY) {
-				evbuffer_add(bufferevent_get_output(task->bev), obuf, nrecv);
-			} else {
-				if (!task->pending_buf) task->pending_buf = evbuffer_new();
-				evbuffer_add(task->pending_buf, obuf, nrecv);
+		/* Post-handshake or client side */
+		task->last_active = task->last_recv = iclock();
+		if (task->bev || (task->user_owned && task->target_port > 0)) {
+			if (task_write_or_queue(task, obuf, (size_t)nrecv) < 0) {
+				free(heapbuf);
+				return xkcp_forward_close_session(task);
 			}
-			task->bytes_out += nrecv;
-			if (task->tunnel) task->tunnel->bytes_out += nrecv;
-		} else if (task->user_owned && task->target_port > 0) {
-			if (!task->pending_buf) task->pending_buf = evbuffer_new();
-			evbuffer_add(task->pending_buf, obuf, nrecv);
-			task->bytes_out += nrecv;
-			if (task->tunnel) task->tunnel->bytes_out += nrecv;
 		}
 
 		free(heapbuf);
@@ -912,18 +1181,22 @@ void dump_task_list(iqueue_head *task_list, struct bufferevent *bev)
 
 void xkcp_task_check_timeout_val(iqueue_head *task_list, int timeout_sec)
 {
-	if (timeout_sec <= 0)
-		return;
-
 	IUINT32 now = iclock();
-	IUINT32 timeout_ms = (IUINT32)timeout_sec * 1000;
 	iqueue_head *p, *n;
 
 	for (p = task_list->next, n = p->next; p != task_list; p = n, n = p->next) {
 		struct xkcp_task *task = iqueue_entry(p, struct xkcp_task, head);
+		int eff_sec = timeout_sec;
+		if (task->user_owned && !task->handshake_done) {
+			if (eff_sec <= 0 || eff_sec > XKCP_UNAUTH_TIMEOUT_SEC)
+				eff_sec = XKCP_UNAUTH_TIMEOUT_SEC;
+		}
+		if (eff_sec <= 0)
+			continue;
+		IUINT32 timeout_ms = (IUINT32)eff_sec * 1000;
 		if (_itimediff(now, task->last_active) > (IINT32)timeout_ms) {
 			debug(LOG_INFO, "task conv [%u] timed out after %d seconds, closing",
-			      task->conv, timeout_sec);
+			      task->conv, eff_sec);
 			if (task->bev)
 				bufferevent_free(task->bev);
 			del_task(task);
@@ -994,6 +1267,7 @@ int xkcp_main(int argc, char **argv)
 {
 	config_init();
 	parse_commandline(argc, argv);
+	xkcp_raise_nofile_limit(65535);
 
 	if (xkcp_get_config()->syslog) {
 		debugconf.log_syslog = 1;
