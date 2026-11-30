@@ -227,9 +227,8 @@ static void test_ikcp_and_jwhash_safety(void)
 	printf("test_ikcp_and_jwhash_safety PASSED!\n");
 }
 
-static void test_auth_replay_and_proto(void)
+static void test_tcp_auth_and_proto(uint32_t now)
 {
-	uint32_t now = 1700000000U;
 	char buf[XKCP_MAX_HDR_LEN];
 	char host_out[128];
 	uint16_t port_out = 0;
@@ -267,12 +266,19 @@ static void test_auth_replay_and_proto(void)
 	assert(xkcp_proto_decode_header_ex("XK\x02", 3, host_out, sizeof(host_out), &port_out, &ver, NULL, NULL) == -1);
 	assert(xkcp_proto_decode_header_ex("XK\x02\x01", 4, host_out, sizeof(host_out), &port_out, &ver, NULL, NULL) == -1);
 	assert(xkcp_proto_decode_header_ex("GET / HTTP/1.1", 14, host_out, sizeof(host_out), &port_out, &ver, NULL, NULL) == 0);
+}
 
-	/* 4. Replay cache checks including bucket capacity & eviction */
-	struct xkcp_replay_cache *rc = xkcp_replay_cache_new();
-	assert(rc != NULL);
+static void test_replay_cache_eviction(struct xkcp_replay_cache *rc, uint32_t now)
+{
+	char buf[XKCP_MAX_HDR_LEN];
+	char host_out[128];
+	uint16_t port_out = 0;
+	uint8_t ver = 0;
+	const uint8_t *ts_ptr = NULL;
+	const uint8_t *token = NULL;
+
 	/* Re-encode fresh for conv=99 at now */
-	hlen = xkcp_auth_encode_header(buf, sizeof(buf), "127.0.0.1", 443, "secret-key", 99, now);
+	int hlen = xkcp_auth_encode_header(buf, sizeof(buf), "127.0.0.1", 443, "secret-key", 99, now);
 	assert(xkcp_proto_decode_header_ex(buf, (size_t)hlen, host_out, sizeof(host_out),
 					   &port_out, &ver, &ts_ptr, &token) == hlen);
 	assert(xkcp_auth_verify_replay(rc, "secret-key", 99, host_out, port_out, ts_ptr, token, now) == 0);
@@ -292,12 +298,17 @@ static void test_auth_replay_and_proto(void)
 		tok[0] = (uint8_t)(399 >> 8);
 		assert(xkcp_replay_cache_check(rc, XKCP_REPLAY_TCP_CONNECT, 399 + 1000, now, tok, now) < 0);
 	}
+}
 
-	/* 5. UDP v2 request & response payload integrity + anti-replay + legacy toggle */
+static void test_udp_v2_auth_and_replay(struct xkcp_replay_cache *rc)
+{
 	char ubuf[512];
+	char ubuf2[512];
+	char host_out[128];
 	const char *ukey = "udp-secret-key";
 	const char *pld = "HELLO_UDP_V2";
 	uint32_t sid = 0;
+	uint16_t port_out = 0;
 	const char *dpld = NULL;
 	size_t dlen = 0;
 	uint8_t rver = 0;
@@ -320,17 +331,20 @@ static void test_auth_replay_and_proto(void)
 	/* First decode succeeds, replay fails */
 	assert(xkcp_udp_decode_req_ex(ubuf, (size_t)elen, &sid, host_out, sizeof(host_out),
 				      &port_out, ukey, 0, rc, &rver, &dpld, &dlen) == 0);
-	assert(rver == XKCP_UDP_VER_V2 && sid == 55 && port_out == 53);
+	assert(rver == XKCP_UDP_VER_V2);
+	assert(sid == 55);
+	assert(port_out == 53);
 	assert(strcmp(host_out, "2001:db8::1") == 0);
-	assert(dlen == strlen(pld) && memcmp(dpld, pld, dlen) == 0);
+	assert(dlen == strlen(pld));
+	assert(memcmp(dpld, pld, dlen) == 0);
 	assert(xkcp_udp_decode_req_ex(ubuf, (size_t)elen, &sid, host_out, sizeof(host_out),
 				      &port_out, ukey, 0, rc, &rver, &dpld, &dlen) < 0);
 
 	/* Two identical payloads in same second must both succeed (distinct nonces) */
-	char ubuf2[512];
 	int elen2 = xkcp_udp_encode_req(ubuf2, sizeof(ubuf2), 55, "8.8.8.8", 53, ukey, pld, strlen(pld));
 	int elen3 = xkcp_udp_encode_req(ubuf, sizeof(ubuf), 55, "8.8.8.8", 53, ukey, pld, strlen(pld));
-	assert(elen2 > 0 && elen3 > 0);
+	assert(elen2 > 0);
+	assert(elen3 > 0);
 	assert(xkcp_udp_decode_req_ex(ubuf2, (size_t)elen2, &sid, host_out, sizeof(host_out),
 				      &port_out, ukey, 0, rc, NULL, &dpld, &dlen) == 0);
 	assert(xkcp_udp_decode_req_ex(ubuf, (size_t)elen3, &sid, host_out, sizeof(host_out),
@@ -338,18 +352,36 @@ static void test_auth_replay_and_proto(void)
 
 	/* v2 response encode, tamper, wrong key, replay */
 	elen = xkcp_udp_encode_resp_v2(ubuf, sizeof(ubuf), 55, ukey, pld, strlen(pld));
-	assert(elen > 0 && (uint8_t)ubuf[2] == XKCP_UDP_VER_V2);
+	assert(elen > 0);
+	assert((uint8_t)ubuf[2] == XKCP_UDP_VER_V2);
 	ubuf[elen - 1] ^= 0x02;
 	assert(xkcp_udp_decode_resp_ex(ubuf, (size_t)elen, &sid, ukey, 0, rc, &dpld, &dlen) < 0);
 	ubuf[elen - 1] ^= 0x02;
 	assert(xkcp_udp_decode_resp_ex(ubuf, (size_t)elen, &sid, "bad-key", 0, rc, &dpld, &dlen) < 0);
 	assert(xkcp_udp_decode_resp_ex(ubuf, (size_t)elen, &sid, ukey, 0, rc, &dpld, &dlen) == 0);
-	assert(sid == 55 && dlen == strlen(pld) && memcmp(dpld, pld, dlen) == 0);
+	assert(sid == 55);
+	assert(dlen == strlen(pld));
+	assert(memcmp(dpld, pld, dlen) == 0);
 	assert(xkcp_udp_decode_resp_ex(ubuf, (size_t)elen, &sid, ukey, 0, rc, &dpld, &dlen) < 0);
+}
+
+static void test_udp_legacy_v1_compat(struct xkcp_replay_cache *rc)
+{
+	char ubuf[512];
+	char ubuf2[512];
+	char host_out[128];
+	const char *ukey = "udp-secret-key";
+	const char *pld = "HELLO_UDP_V2";
+	uint32_t sid = 0;
+	uint16_t port_out = 0;
+	const char *dpld = NULL;
+	size_t dlen = 0;
+	uint8_t rver = 0;
 
 	/* Legacy v1 rejected when allow_legacy_udp==0, accepted when allow_legacy_udp==1 */
-	elen = xkcp_udp_encode_req_ex(ubuf, sizeof(ubuf), 77, "8.8.8.8", 53, "", 1, pld, strlen(pld));
-	assert(elen > 0 && (uint8_t)ubuf[2] == XKCP_UDP_VER);
+	int elen = xkcp_udp_encode_req_ex(ubuf, sizeof(ubuf), 77, "8.8.8.8", 53, "", 1, pld, strlen(pld));
+	assert(elen > 0);
+	assert((uint8_t)ubuf[2] == XKCP_UDP_VER);
 	assert(xkcp_udp_decode_req_ex(ubuf, (size_t)elen, &sid, host_out, sizeof(host_out),
 				      &port_out, "", 0, rc, NULL, &dpld, &dlen) < 0);
 	assert(xkcp_udp_decode_req_ex(ubuf, (size_t)elen, &sid, host_out, sizeof(host_out),
@@ -358,25 +390,33 @@ static void test_auth_replay_and_proto(void)
 
 	/* Keyed legacy v1 bidirectional compatibility (new client <-> v1 server & v1 client <-> new server) */
 	elen = xkcp_udp_encode_req_ex(ubuf, sizeof(ubuf), 88, "8.8.4.4", 53, ukey, 1, pld, strlen(pld));
-	assert(elen > 0 && (uint8_t)ubuf[2] == XKCP_UDP_VER);
+	assert(elen > 0);
+	assert((uint8_t)ubuf[2] == XKCP_UDP_VER);
 	assert(xkcp_udp_decode_req_ex(ubuf, (size_t)elen, &sid, host_out, sizeof(host_out),
 				      &port_out, ukey, 0, rc, NULL, &dpld, &dlen) < 0);
 	assert(xkcp_udp_decode_req_ex(ubuf, (size_t)elen, &sid, host_out, sizeof(host_out),
 				      &port_out, "wrong-key", 1, rc, NULL, &dpld, &dlen) < 0);
 	assert(xkcp_udp_decode_req_ex(ubuf, (size_t)elen, &sid, host_out, sizeof(host_out),
 				      &port_out, ukey, 1, rc, &rver, &dpld, &dlen) == 0);
-	assert(rver == XKCP_UDP_VER && sid == 88 && port_out == 53 && strcmp(host_out, "8.8.4.4") == 0);
-	assert(dlen == strlen(pld) && memcmp(dpld, pld, dlen) == 0);
+	assert(rver == XKCP_UDP_VER);
+	assert(sid == 88);
+	assert(port_out == 53);
+	assert(strcmp(host_out, "8.8.4.4") == 0);
+	assert(dlen == strlen(pld));
+	assert(memcmp(dpld, pld, dlen) == 0);
 
 	/* Second legacy v1 datagram in the same second on the same session_id MUST succeed (not false-positive replay) */
 	{
 		const char *pld_b = "SECOND_LEGACY_DATAGRAM";
 		int elen_b = xkcp_udp_encode_req_ex(ubuf2, sizeof(ubuf2), 88, "8.8.4.4", 53,
 						    ukey, 1, pld_b, strlen(pld_b));
-		assert(elen_b > 0 && (uint8_t)ubuf2[2] == XKCP_UDP_VER);
+		assert(elen_b > 0);
+		assert((uint8_t)ubuf2[2] == XKCP_UDP_VER);
 		assert(xkcp_udp_decode_req_ex(ubuf2, (size_t)elen_b, &sid, host_out, sizeof(host_out),
 					      &port_out, ukey, 1, rc, &rver, &dpld, &dlen) == 0);
-		assert(sid == 88 && dlen == strlen(pld_b) && memcmp(dpld, pld_b, dlen) == 0);
+		assert(sid == 88);
+		assert(dlen == strlen(pld_b));
+		assert(memcmp(dpld, pld_b, dlen) == 0);
 	}
 
 	elen = xkcp_udp_encode_resp_ex(ubuf, sizeof(ubuf), 88, ukey, 1, pld, strlen(pld));
@@ -384,9 +424,24 @@ static void test_auth_replay_and_proto(void)
 	assert((uint8_t)ubuf[2] == XKCP_UDP_VER);
 	assert(xkcp_udp_decode_resp_ex(ubuf, (size_t)elen, &sid, ukey, 0, rc, &dpld, &dlen) < 0);
 	assert(xkcp_udp_decode_resp_ex(ubuf, (size_t)elen, &sid, ukey, 1, rc, &dpld, &dlen) == 0);
-	assert(sid == 88 && dlen == strlen(pld) && memcmp(dpld, pld, dlen) == 0);
+	assert(sid == 88);
+	assert(dlen == strlen(pld));
+	assert(memcmp(dpld, pld, dlen) == 0);
+}
 
+static void test_auth_replay_and_proto(void)
+{
+	uint32_t now = 1700000000U;
+
+	test_tcp_auth_and_proto(now);
+
+	struct xkcp_replay_cache *rc = xkcp_replay_cache_new();
+	assert(rc != NULL);
+	test_replay_cache_eviction(rc, now);
+	test_udp_v2_auth_and_replay(rc);
+	test_udp_legacy_v1_compat(rc);
 	xkcp_replay_cache_free(rc);
+
 	printf("test_auth_replay_and_proto PASSED!\n");
 }
 

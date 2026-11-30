@@ -68,10 +68,8 @@ static void server_session_insert(struct xkcp_tunnel *tunnel, struct udp_server_
 	tunnel->udp_server_session_count++;
 }
 
-static void udp_server_session_free(struct udp_server_session *s)
+static void udp_server_session_detach_dns(struct udp_server_session *s)
 {
-	if (!s)
-		return;
 	if (s->dns_ctx) {
 		if (s->dns_ctx->session && s->tunnel && s->tunnel->udp_dns_pending > 0)
 			s->tunnel->udp_dns_pending--;
@@ -88,6 +86,30 @@ static void udp_server_session_free(struct udp_server_session *s)
 			evdns_getaddrinfo_cancel(s->dns_req);
 		s->dns_req = NULL;
 	}
+}
+
+static void udp_server_session_unlink_hash(struct udp_server_session *s)
+{
+	if (!s->tunnel)
+		return;
+	size_t b = hash_server_session(&s->client_sa, s->session_id);
+	struct udp_server_session **pp = &s->tunnel->udp_server_buckets[b];
+	while (*pp) {
+		if (*pp == s) {
+			*pp = s->hnext;
+			break;
+		}
+		pp = &(*pp)->hnext;
+	}
+	if (s->tunnel->udp_server_session_count > 0)
+		s->tunnel->udp_server_session_count--;
+}
+
+static void udp_server_session_free(struct udp_server_session *s)
+{
+	if (!s)
+		return;
+	udp_server_session_detach_dns(s);
 	if (s->pending_pkts) {
 		evbuffer_free(s->pending_pkts);
 		s->pending_pkts = NULL;
@@ -101,19 +123,7 @@ static void udp_server_session_free(struct udp_server_session *s)
 		close(s->target_fd);
 		s->target_fd = -1;
 	}
-	if (s->tunnel) {
-		size_t b = hash_server_session(&s->client_sa, s->session_id);
-		struct udp_server_session **pp = &s->tunnel->udp_server_buckets[b];
-		while (*pp) {
-			if (*pp == s) {
-				*pp = s->hnext;
-				break;
-			}
-			pp = &(*pp)->hnext;
-		}
-		if (s->tunnel->udp_server_session_count > 0)
-			s->tunnel->udp_server_session_count--;
-	}
+	udp_server_session_unlink_hash(s);
 	iqueue_del(&s->node);
 	free(s);
 }
@@ -231,75 +241,71 @@ static void udp_server_target_cb(evutil_socket_t fd, short what, void *arg)
 	}
 }
 
-static void udp_server_dns_cb(int result, struct evutil_addrinfo *res, void *arg)
+static struct udp_server_session *udp_dns_ctx_take_session(struct udp_dns_ctx *ctx)
 {
-	struct udp_dns_ctx *ctx = arg;
-	if (!ctx) {
-		if (res) evutil_freeaddrinfo(res);
-		return;
-	}
-
+	if (!ctx)
+		return NULL;
 	iqueue_del(&ctx->node);
 	struct udp_server_session *session = ctx->session;
 	if (session && ctx->tunnel && ctx->tunnel->udp_dns_pending > 0)
 		ctx->tunnel->udp_dns_pending--;
 	free(ctx);
+	return session;
+}
 
-	if (!session) {
-		if (res) evutil_freeaddrinfo(res);
-		return;
+static struct evutil_addrinfo *udp_dns_pick_addr(struct evutil_addrinfo *res, size_t max_len)
+{
+	struct evutil_addrinfo *ai;
+
+	for (ai = res; ai; ai = ai->ai_next) {
+		if ((ai->ai_family == AF_INET || ai->ai_family == AF_INET6) &&
+		    ai->ai_addr && ai->ai_addrlen <= max_len)
+			return ai;
+	}
+	return NULL;
+}
+
+static int udp_server_bind_resolved_target(struct udp_server_session *session,
+					   const struct evutil_addrinfo *ai)
+{
+	int target_fd = socket(ai->ai_family, SOCK_DGRAM, 0);
+	if (target_fd < 0)
+		return -1;
+
+	int flags = fcntl(target_fd, F_GETFD);
+	if (flags >= 0)
+		fcntl(target_fd, F_SETFD, flags | FD_CLOEXEC);
+	evutil_make_socket_nonblocking(target_fd);
+
+	memset(&session->target_sa, 0, sizeof(session->target_sa));
+	memcpy(&session->target_sa, ai->ai_addr, ai->ai_addrlen);
+	session->target_sa_len = (socklen_t)ai->ai_addrlen;
+	session->target_family = ai->ai_family;
+	if (ai->ai_family == AF_INET) {
+		((struct sockaddr_in *)&session->target_sa)->sin_port =
+			htons(session->target_port);
+	} else {
+		((struct sockaddr_in6 *)&session->target_sa)->sin6_port =
+			htons(session->target_port);
 	}
 
-	session->dns_req = NULL;
-	session->dns_ctx = NULL;
-
-	if (result == 0 && res) {
-		struct evutil_addrinfo *ai = NULL;
-		for (ai = res; ai; ai = ai->ai_next) {
-			if ((ai->ai_family == AF_INET || ai->ai_family == AF_INET6) &&
-			    ai->ai_addr && ai->ai_addrlen <= sizeof(session->target_sa))
-				break;
-		}
-		if (ai) {
-			int target_fd = socket(ai->ai_family, SOCK_DGRAM, 0);
-			if (target_fd >= 0) {
-				int flags = fcntl(target_fd, F_GETFD);
-				if (flags >= 0)
-					fcntl(target_fd, F_SETFD, flags | FD_CLOEXEC);
-				evutil_make_socket_nonblocking(target_fd);
-
-				memset(&session->target_sa, 0, sizeof(session->target_sa));
-				memcpy(&session->target_sa, ai->ai_addr, ai->ai_addrlen);
-				session->target_sa_len = (socklen_t)ai->ai_addrlen;
-				session->target_family = ai->ai_family;
-				if (ai->ai_family == AF_INET) {
-					((struct sockaddr_in *)&session->target_sa)->sin_port =
-						htons(session->target_port);
-				} else {
-					((struct sockaddr_in6 *)&session->target_sa)->sin6_port =
-						htons(session->target_port);
-				}
-
-				session->target_fd = target_fd;
-				session->target_ev = event_new(session->tunnel->base, target_fd,
-							       EV_READ | EV_PERSIST,
-							       udp_server_target_cb, session);
-				if (session->target_ev) {
-					event_add(session->target_ev, NULL);
-					session->dns_resolved = 1;
-					udp_server_flush_pending(session);
-					evutil_freeaddrinfo(res);
-					return;
-				}
-				close(target_fd);
-				session->target_fd = -1;
-			}
-		}
+	session->target_fd = target_fd;
+	session->target_ev = event_new(session->tunnel->base, target_fd,
+				       EV_READ | EV_PERSIST,
+				       udp_server_target_cb, session);
+	if (!session->target_ev) {
+		close(target_fd);
+		session->target_fd = -1;
+		return -1;
 	}
+	event_add(session->target_ev, NULL);
+	session->dns_resolved = 1;
+	udp_server_flush_pending(session);
+	return 0;
+}
 
-	if (res)
-		evutil_freeaddrinfo(res);
-
+static void udp_server_dns_fail(struct udp_server_session *session, int result)
+{
 	debug(LOG_ERR, "[%s] async resolve UDP target host [%s] failed (err=%d)",
 	      session->tunnel ? session->tunnel->name : "server",
 	      session->target_host, result);
@@ -308,6 +314,27 @@ static void udp_server_dns_cb(int result, struct evutil_addrinfo *res, void *arg
 		evbuffer_free(session->pending_pkts);
 		session->pending_pkts = NULL;
 	}
+}
+
+static void udp_server_dns_cb(int result, struct evutil_addrinfo *res, void *arg)
+{
+	struct udp_server_session *session = udp_dns_ctx_take_session(arg);
+	if (!session) {
+		if (res) evutil_freeaddrinfo(res);
+		return;
+	}
+
+	session->dns_req = NULL;
+	session->dns_ctx = NULL;
+
+	struct evutil_addrinfo *ai = NULL;
+	if (result == 0 && res)
+		ai = udp_dns_pick_addr(res, sizeof(session->target_sa));
+	int ok = (ai != NULL && udp_server_bind_resolved_target(session, ai) == 0);
+	if (res)
+		evutil_freeaddrinfo(res);
+	if (!ok)
+		udp_server_dns_fail(session, result);
 }
 
 int init_server_udp(struct xkcp_tunnel *tunnel)

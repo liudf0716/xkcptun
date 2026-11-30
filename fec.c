@@ -104,6 +104,28 @@ static int fec_parse_hdr(const char *pkt, int len, int *parity, uint8_t *idx,
 	return 0;
 }
 
+static int fec_params_valid(int datashard, int parityshard, int shard_cap)
+{
+	if (datashard < 1 || datashard > FEC_SHARD_MAX)
+		return 0;
+	if (parityshard < 0 || parityshard > FEC_SHARD_MAX)
+		return 0;
+	if (datashard + parityshard > 64)
+		return 0;
+	if (shard_cap <= 0 || shard_cap > 60000)
+		return 0;
+	return 1;
+}
+
+static int fec_shard_idx_valid(int parity, uint8_t idx,
+			       uint16_t size, uint16_t olen,
+			       int datashard, int parityshard)
+{
+	if (!parity)
+		return idx < datashard;
+	return idx >= datashard && idx < datashard + parityshard && olen == size;
+}
+
 int fec_validate_hdr(const char *pkt, int len,
 		     int datashard, int parityshard, int shard_cap)
 {
@@ -111,10 +133,7 @@ int fec_validate_hdr(const char *pkt, int len,
 	uint8_t idx;
 	uint16_t gid, size, olen;
 
-	if (!pkt || datashard < 1 || datashard > FEC_SHARD_MAX ||
-	    parityshard < 0 || parityshard > FEC_SHARD_MAX ||
-	    datashard + parityshard > 64 ||
-	    shard_cap <= 0 || shard_cap > 60000)
+	if (!pkt || !fec_params_valid(datashard, parityshard, shard_cap))
 		return -1;
 
 	if (fec_parse_hdr(pkt, len, &parity, &idx, &gid, &size, &olen) < 0)
@@ -123,13 +142,8 @@ int fec_validate_hdr(const char *pkt, int len,
 	if (size < FEC_LEN_PREFIX || size > FEC_LEN_PREFIX + shard_cap)
 		return -1;
 
-	if (!parity) {
-		if (idx >= datashard)
-			return -1;
-	} else {
-		if (idx < datashard || idx >= datashard + parityshard || olen != size)
-			return -1;
-	}
+	if (!fec_shard_idx_valid(parity, idx, size, olen, datashard, parityshard))
+		return -1;
 
 	return 0;
 }

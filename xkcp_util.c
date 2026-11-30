@@ -268,6 +268,49 @@ static int bpf_ensure_open(struct xkcp_bpf_map_cache *m, const char *tc_path, co
 	return -1;
 }
 
+static int bpf_prepare_cache(struct xkcp_bpf_map_cache *m, const char *tc_path, const char *root_path)
+{
+	time_t now = time(NULL);
+	if (m->fd >= 0 && now != m->last_check) {
+		m->last_check = now;
+		if (bpf_cache_needs_reopen(m, tc_path, root_path))
+			bpf_close_cache(m);
+	}
+	if (m->fd < 0)
+		return bpf_ensure_open(m, tc_path, root_path);
+	return 0;
+}
+
+static int bpf_lookup_once(int fd, const void *key, void *val, size_t val_size)
+{
+	union bpf_attr lookup_attr;
+
+	memset(val, 0, val_size);
+	memset(&lookup_attr, 0, sizeof(lookup_attr));
+	lookup_attr.map_fd = (uint32_t)fd;
+	lookup_attr.key = (uint64_t)(uintptr_t)key;
+	lookup_attr.value = (uint64_t)(uintptr_t)val;
+
+	return (int)syscall(__NR_bpf, BPF_MAP_LOOKUP_ELEM, &lookup_attr, sizeof(lookup_attr));
+}
+
+static int bpf_lookup_with_retry(struct xkcp_bpf_map_cache *m, const char *tc_path,
+				 const char *root_path, const void *key,
+				 void *val, size_t val_size)
+{
+	if (bpf_lookup_once(m->fd, key, val, val_size) == 0)
+		return 0;
+
+	if (errno != EBADF && !bpf_cache_needs_reopen(m, tc_path, root_path))
+		return -1;
+
+	bpf_close_cache(m);
+	if (bpf_ensure_open(m, tc_path, root_path) < 0)
+		return -1;
+
+	return bpf_lookup_once(m->fd, key, val, val_size) == 0 ? 0 : -1;
+}
+
 int xkcp_bpf_map_lookup(struct xkcp_bpf_map_cache *m, const void *key,
 			void *val, size_t val_size)
 {
@@ -280,38 +323,10 @@ int xkcp_bpf_map_lookup(struct xkcp_bpf_map_cache *m, const void *key,
 	snprintf(tc_path, sizeof(tc_path), "/sys/fs/bpf/tc/globals/%s", m->map_name);
 	snprintf(root_path, sizeof(root_path), "/sys/fs/bpf/%s", m->map_name);
 
-	time_t now = time(NULL);
-	if (m->fd >= 0 && now != m->last_check) {
-		m->last_check = now;
-		if (bpf_cache_needs_reopen(m, tc_path, root_path))
-			bpf_close_cache(m);
-	}
+	if (bpf_prepare_cache(m, tc_path, root_path) < 0)
+		return -1;
 
-	if (m->fd < 0) {
-		if (bpf_ensure_open(m, tc_path, root_path) < 0)
-			return -1;
-	}
-
-	for (int attempt = 0; attempt < 2; attempt++) {
-		union bpf_attr lookup_attr;
-		memset(val, 0, val_size);
-		memset(&lookup_attr, 0, sizeof(lookup_attr));
-		lookup_attr.map_fd = (uint32_t)m->fd;
-		lookup_attr.key = (uint64_t)(uintptr_t)key;
-		lookup_attr.value = (uint64_t)(uintptr_t)val;
-
-		if (syscall(__NR_bpf, BPF_MAP_LOOKUP_ELEM, &lookup_attr, sizeof(lookup_attr)) == 0)
-			return 0;
-
-		if (attempt == 0 &&
-		    (errno == EBADF || bpf_cache_needs_reopen(m, tc_path, root_path))) {
-			bpf_close_cache(m);
-			if (bpf_ensure_open(m, tc_path, root_path) == 0)
-				continue;
-		}
-		break;
-	}
-	return -1;
+	return bpf_lookup_with_retry(m, tc_path, root_path, key, val, val_size);
 }
 #endif
 

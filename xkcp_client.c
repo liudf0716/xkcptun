@@ -54,18 +54,18 @@
 
 extern struct event_base *g_exit_base;
 
+static int client_is_udp_tunnel(const struct xkcp_tunnel *tunnel)
+{
+	return tunnel && tunnel->param.proto &&
+	       strcmp(tunnel->param.proto, "udp") == 0;
+}
+
 /* deliver one raw KCP packet (post-FEC-decode) to the session layer */
 static void client_handle_packet(struct xkcp_tunnel *tunnel, char *buf, int nrecv)
 {
-	if (tunnel && tunnel->param.proto && strcmp(tunnel->param.proto, "udp") == 0) {
-		if (nrecv >= (int)sizeof(struct xkcp_udp_resp_hdr) &&
-		    (uint8_t)buf[0] == XKCP_UDP_MAGIC_0 &&
-		    (uint8_t)buf[1] == XKCP_UDP_MAGIC_1 &&
-		    ((uint8_t)buf[2] == XKCP_UDP_VER_V2 ||
-		     ((uint8_t)buf[2] == XKCP_UDP_VER && tunnel->param.allow_legacy_udp)) &&
-		    (uint8_t)buf[3] == XKCP_UDP_CMD_RESP) {
+	if (client_is_udp_tunnel(tunnel)) {
+		if (xkcp_udp_is_resp_pkt(buf, nrecv, tunnel->param.allow_legacy_udp))
 			udp_proxy_handle_server_packet(tunnel, buf, nrecv);
-		}
 		return;
 	}
 
