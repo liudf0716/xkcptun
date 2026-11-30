@@ -65,6 +65,8 @@ struct xkcp_param {
 	int 	sock_buf;		    // sockbuf
 	int 	keepalive;		    // keepalive ping interval (seconds)
 	int 	conn_timeout;	    // conn_timeout (seconds, 0=disabled)
+	int		allow_legacy_udp;	// 1 = allow legacy v1/unauth UDP packets (default: 0)
+	int		allow_legacy_unauth;// 1 = allow legacy unauthenticated fallback/v1 TCP (default: 0)
 };
 
 struct xkcp_config {

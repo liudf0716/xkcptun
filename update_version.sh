@@ -1,6 +1,7 @@
 #!/bin/bash
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-TARGET_FILE="${SCRIPT_DIR}/version.h"
+TARGET_FILE="${1:-${SCRIPT_DIR}/version.h}"
+mkdir -p "$(dirname "$TARGET_FILE")"
 
 # Allow explicit override (e.g. from OpenWrt/packaging builds without .git)
 if [ -n "$XKCP_VERSION" ]; then
@@ -30,6 +31,11 @@ elif [ -d "${SCRIPT_DIR}/.git" ] && command -v git >/dev/null 2>&1; then
     fi
 
     VERSION="${MAJOR_VERSION}.${MONTH}.${COMMIT_COUNT}-${GIT_HASH}${DIRTY}"
+elif [ -f "${SCRIPT_DIR}/version.h" ]; then
+    if [ "$TARGET_FILE" != "${SCRIPT_DIR}/version.h" ]; then
+        cp "${SCRIPT_DIR}/version.h" "$TARGET_FILE"
+    fi
+    exit 0
 elif [ -f "$TARGET_FILE" ]; then
     # No .git directory and existing version.h present: keep as-is
     exit 0

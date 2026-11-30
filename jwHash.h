@@ -41,6 +41,7 @@ typedef enum
 	HASHALREADYADDED,
 	HASHDELETED,
 	HASHNOTFOUND,
+	HASHOOM,
 } HASHRESULT;
 
 typedef enum

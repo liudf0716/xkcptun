@@ -16,12 +16,18 @@
  */
 
 #include <string.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/time.h>
 
 #include "xkcp_auth.h"
 #include "xkcp_proto.h"
 
-/* "xkcp-auth-v2" || conv(4) || ts(4) || atype(1) || addr(<=261) || port(2) */
+/* "xkcp-auth-v2" || conv(4) || ts(4) || atype(1) || addr(<=256) || port(2) */
 #define AUTH_MSG_MAX	300
+/* "xkcp-udp-req-v2"(15) || sid(4) || ts(4) || nonce(4) || atype(1) || addr(<=256) || port(2) || sha256(32) */
+#define UDP_AUTH_MSG_MAX 360
 
 /* ---- SHA-256 (FIPS 180-4) -------------------------------------------- */
 
@@ -198,16 +204,72 @@ static uint32_t get_le32(const uint8_t *p)
 	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-int xkcp_auth_digest(const char *key, uint32_t conv, uint32_t ts,
-		     const char *host, uint16_t port, uint8_t out[32])
+void xkcp_auth_sha256(const void *data, size_t len, uint8_t out[32])
+{
+	struct sha256_ctx c;
+
+	sha256_init(&c);
+	if (data && len > 0)
+		sha256_update(&c, data, len);
+	sha256_final(&c, out);
+}
+
+uint32_t xkcp_auth_nonce32(void)
+{
+	uint32_t v = 0;
+	int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		ssize_t n = read(fd, &v, sizeof(v));
+		close(fd);
+		if (n == (ssize_t)sizeof(v) && v != 0)
+			return v;
+	}
+	{
+		static uint32_t seq = 1;
+		struct timeval tv;
+		gettimeofday(&tv, NULL);
+		v = (uint32_t)tv.tv_sec ^ ((uint32_t)tv.tv_usec << 11) ^
+		    ((uint32_t)getpid() << 16) ^ (seq++ * 2654435761U);
+		return v ? v : 1U;
+	}
+}
+
+int xkcp_auth_ts_valid(uint32_t t, uint32_t now_sec)
+{
+	uint32_t fwd = now_sec - t;
+	uint32_t bwd = t - now_sec;
+	if (fwd > XKCP_AUTH_WINDOW_SEC && bwd > XKCP_AUTH_WINDOW_SEC)
+		return -1;
+	return 0;
+}
+
+int xkcp_auth_ct_cmp16(const uint8_t *a, const uint8_t *b)
+{
+	uint8_t d = 0;
+	int i;
+
+	if (!a || !b)
+		return -1;
+	for (i = 0; i < XKCP_AUTH_TOKEN_LEN; i++)
+		d |= a[i] ^ b[i];
+	return d != 0;
+}
+
+static int xkcp_auth_digest_internal(const char *key, uint32_t conv, uint32_t ts,
+				     const char *host, uint16_t port,
+				     int allow_static, uint8_t out[32])
 {
 	uint8_t msg[AUTH_MSG_MAX];
 	uint8_t addr[XKCP_AUTH_ADDR_MAX];
 	uint8_t atype = 0;
 	int addr_len;
-	size_t klen = strlen(key);
+	size_t klen;
 	size_t off;
 
+	if (!key || key[0] == '\0' || !host || (!allow_static && port == 0) || !out)
+		return -1;
+
+	klen = strlen(key);
 	memcpy(msg, "xkcp-auth-v2", 12);
 	off = 12;
 	put_le32(msg + off, conv); off += 4;
@@ -226,14 +288,79 @@ int xkcp_auth_digest(const char *key, uint32_t conv, uint32_t ts,
 	return 0;
 }
 
-static int ct_memcmp16(const uint8_t *a, const uint8_t *b)
+int xkcp_auth_digest(const char *key, uint32_t conv, uint32_t ts,
+		     const char *host, uint16_t port, uint8_t out[32])
 {
-	uint8_t d = 0;
-	int i;
+	return xkcp_auth_digest_internal(key, conv, ts, host, port, 0, out);
+}
 
-	for (i = 0; i < XKCP_AUTH_TOKEN_LEN; i++)
-		d |= a[i] ^ b[i];
-	return d != 0;
+int xkcp_auth_udp_req_digest(const char *key, uint32_t session_id, uint32_t ts,
+			     uint32_t nonce, const char *host, uint16_t port,
+			     const void *payload, size_t payload_len,
+			     uint8_t out[32])
+{
+	uint8_t msg[UDP_AUTH_MSG_MAX];
+	uint8_t addr[XKCP_AUTH_ADDR_MAX];
+	uint8_t pld_hash[32];
+	uint8_t atype = 0;
+	int addr_len;
+	size_t klen;
+	size_t off;
+
+	if (!key || key[0] == '\0' || !host || port == 0 || !out)
+		return -1;
+
+	klen = strlen(key);
+	xkcp_auth_sha256(payload, payload_len, pld_hash);
+
+	memcpy(msg, "xkcp-udp-req-v2", 15);
+	off = 15;
+	put_le32(msg + off, session_id); off += 4;
+	put_le32(msg + off, ts); off += 4;
+	put_le32(msg + off, nonce); off += 4;
+
+	addr_len = xkcp_proto_serialize_addr(host, addr, sizeof(addr), &atype);
+	if (addr_len <= 0)
+		return -1;
+	if (off + 1 + (size_t)addr_len + 2 + 32 > sizeof(msg))
+		return -1;
+	msg[off++] = atype;
+	memcpy(msg + off, addr, (size_t)addr_len);
+	off += (size_t)addr_len;
+	msg[off++] = (uint8_t)(port & 0xff);
+	msg[off++] = (uint8_t)(port >> 8);
+	memcpy(msg + off, pld_hash, 32);
+	off += 32;
+
+	hmac_sha256((const uint8_t *)key, klen, msg, off, out);
+	return 0;
+}
+
+int xkcp_auth_udp_resp_digest(const char *key, uint32_t session_id, uint32_t ts,
+			      uint32_t nonce, const void *payload,
+			      size_t payload_len, uint8_t out[32])
+{
+	uint8_t msg[64];
+	uint8_t pld_hash[32];
+	size_t klen;
+	size_t off;
+
+	if (!key || key[0] == '\0' || !out)
+		return -1;
+
+	klen = strlen(key);
+	xkcp_auth_sha256(payload, payload_len, pld_hash);
+
+	memcpy(msg, "xkcp-udp-resp-v2", 16);
+	off = 16;
+	put_le32(msg + off, session_id); off += 4;
+	put_le32(msg + off, ts); off += 4;
+	put_le32(msg + off, nonce); off += 4;
+	memcpy(msg + off, pld_hash, 32);
+	off += 32;
+
+	hmac_sha256((const uint8_t *)key, klen, msg, off, out);
+	return 0;
 }
 
 int xkcp_auth_encode_header(char *buf, size_t buflen, const char *host,
@@ -244,7 +371,7 @@ int xkcp_auth_encode_header(char *buf, size_t buflen, const char *host,
 	int n;
 	size_t off;
 
-	if (!buf || !key || !host)
+	if (!buf || !key || key[0] == '\0' || !host || port == 0)
 		return -1;
 
 	n = xkcp_proto_encode_header(buf, buflen, host, port);
@@ -267,25 +394,224 @@ int xkcp_auth_encode_header(char *buf, size_t buflen, const char *host,
 	return (int)off;
 }
 
-int xkcp_auth_verify(const char *key, uint32_t conv, const char *host,
-		     uint16_t port, const uint8_t *ts, const uint8_t *token,
-		     uint32_t now_sec)
+int xkcp_auth_encode_static_header(char *buf, size_t buflen, const char *key,
+				   uint32_t conv, uint32_t now_sec)
+{
+	uint8_t digest[32];
+	size_t hdr_len = sizeof(struct xkcp_hdr_prefix) + 4 + 2 +
+			 XKCP_AUTH_TS_LEN + XKCP_AUTH_TOKEN_LEN;
+	size_t off;
+
+	if (!buf || !key || key[0] == '\0' || buflen < hdr_len)
+		return -1;
+
+	struct xkcp_hdr_prefix *hdr = (struct xkcp_hdr_prefix *)buf;
+	hdr->magic[0] = XKCP_PROTO_MAGIC_0;
+	hdr->magic[1] = XKCP_PROTO_MAGIC_1;
+	hdr->ver = XKCP_PROTO_VER_2;
+	hdr->cmd = XKCP_CMD_CONNECT;
+	hdr->atype = XKCP_ATYPE_IPV4;
+
+	off = sizeof(struct xkcp_hdr_prefix);
+	memset(buf + off, 0, 6); /* 0.0.0.0 : 0 */
+	off += 6;
+
+	if (xkcp_auth_digest_internal(key, conv, now_sec, "0.0.0.0", 0, 1, digest) < 0)
+		return -1;
+
+	put_le32((uint8_t *)buf + off, now_sec);
+	off += XKCP_AUTH_TS_LEN;
+	memcpy(buf + off, digest, XKCP_AUTH_TOKEN_LEN);
+	off += XKCP_AUTH_TOKEN_LEN;
+
+	return (int)off;
+}
+
+static int xkcp_auth_verify_internal(const char *key, uint32_t conv,
+				     const char *host, uint16_t port,
+				     const uint8_t *ts, const uint8_t *token,
+				     uint32_t now_sec, int allow_static)
 {
 	uint8_t digest[32];
 	uint32_t t;
 
-	if (!key || !host || !ts || !token)
+	if (!key || key[0] == '\0' || !host || (!allow_static && port == 0) || !ts || !token)
 		return -1;
 
 	t = get_le32(ts);
-	{
-		uint32_t diff = (now_sec >= t) ? (now_sec - t) : (t - now_sec);
-		if (diff > (uint32_t)XKCP_AUTH_WINDOW_SEC)
-			return -1;
-	}
-
-	if (xkcp_auth_digest(key, conv, t, host, port, digest) < 0)
+	if (xkcp_auth_ts_valid(t, now_sec) < 0)
 		return -1;
 
-	return ct_memcmp16(digest, token) ? -1 : 0;
+	if (xkcp_auth_digest_internal(key, conv, t, host, port, allow_static, digest) < 0)
+		return -1;
+
+	return xkcp_auth_ct_cmp16(digest, token) ? -1 : 0;
+}
+
+int xkcp_auth_verify(const char *key, uint32_t conv, const char *host,
+		     uint16_t port, const uint8_t *ts, const uint8_t *token,
+		     uint32_t now_sec)
+{
+	return xkcp_auth_verify_internal(key, conv, host, port, ts, token, now_sec, 0);
+}
+
+/* ---- bounded time-bucket replay cache ---------------------------------- */
+
+#define XKCP_REPLAY_BUCKET_SEC	64
+#define XKCP_REPLAY_BUCKETS	32	/* 32 * 64 = 2048s > 1201s window */
+#define XKCP_REPLAY_HASH_SLOTS	512
+#define XKCP_REPLAY_HASH_MASK	(XKCP_REPLAY_HASH_SLOTS - 1)
+#define XKCP_REPLAY_BUCKET_CAP	256
+
+struct xkcp_replay_slot {
+	uint32_t id;
+	uint32_t ts;
+	uint8_t  token[XKCP_AUTH_TOKEN_LEN];
+	uint8_t  kind;
+	uint8_t  used;
+	uint16_t ring_pos;
+};
+
+struct xkcp_replay_bucket {
+	uint32_t epoch;
+	uint16_t count;
+	uint16_t ring_head;
+	uint8_t  initialized;
+	uint16_t ring[XKCP_REPLAY_BUCKET_CAP];
+	struct xkcp_replay_slot slots[XKCP_REPLAY_HASH_SLOTS];
+};
+
+struct xkcp_replay_cache {
+	struct xkcp_replay_bucket buckets[XKCP_REPLAY_BUCKETS];
+};
+
+static uint16_t replay_slot_hash(uint8_t kind, uint32_t id, uint32_t ts,
+				 const uint8_t token[XKCP_AUTH_TOKEN_LEN])
+{
+	uint32_t h = 2166136261U;
+	int i;
+
+	h = (h ^ kind) * 16777619U;
+	h = (h ^ id) * 16777619U;
+	h = (h ^ ts) * 16777619U;
+	for (i = 0; i < XKCP_AUTH_TOKEN_LEN; i++)
+		h = (h ^ token[i]) * 16777619U;
+	return (uint16_t)(h & XKCP_REPLAY_HASH_MASK);
+}
+
+struct xkcp_replay_cache *xkcp_replay_cache_new(void)
+{
+	return calloc(1, sizeof(struct xkcp_replay_cache));
+}
+
+void xkcp_replay_cache_free(struct xkcp_replay_cache *rc)
+{
+	free(rc);
+}
+
+void xkcp_replay_cache_reset(struct xkcp_replay_cache *rc)
+{
+	if (rc)
+		memset(rc, 0, sizeof(*rc));
+}
+
+int xkcp_replay_cache_check(struct xkcp_replay_cache *rc,
+			    uint8_t kind, uint32_t id, uint32_t ts,
+			    const uint8_t token[XKCP_AUTH_TOKEN_LEN],
+			    uint32_t now_sec)
+{
+	uint32_t epoch, bidx;
+	struct xkcp_replay_bucket *b;
+	uint16_t idx, rpos;
+	size_t probes;
+
+	if (!rc || !token)
+		return -1;
+	if (xkcp_auth_ts_valid(ts, now_sec) < 0)
+		return -1;
+
+	epoch = ts / XKCP_REPLAY_BUCKET_SEC;
+	bidx = epoch % XKCP_REPLAY_BUCKETS;
+	b = &rc->buckets[bidx];
+
+	if (!b->initialized || b->epoch != epoch) {
+		memset(b, 0, sizeof(*b));
+		b->initialized = 1;
+		b->epoch = epoch;
+	}
+
+	idx = replay_slot_hash(kind, id, ts, token);
+	for (probes = 0; probes < XKCP_REPLAY_HASH_SLOTS; probes++) {
+		struct xkcp_replay_slot *s = &b->slots[idx];
+		if (!s->used)
+			break;
+		if (s->kind == kind && s->id == id && s->ts == ts &&
+		    memcmp(s->token, token, XKCP_AUTH_TOKEN_LEN) == 0)
+			return -1; /* Replay */
+		idx = (uint16_t)((idx + 1) & XKCP_REPLAY_HASH_MASK);
+	}
+
+	if (b->count >= XKCP_REPLAY_BUCKET_CAP) {
+		/* Evict FIFO-oldest entry using backward-shift deletion */
+		uint16_t hole = b->ring[b->ring_head];
+		uint16_t cur = (uint16_t)((hole + 1) & XKCP_REPLAY_HASH_MASK);
+
+		b->ring_head = (uint16_t)((b->ring_head + 1) % XKCP_REPLAY_BUCKET_CAP);
+		while (b->slots[cur].used) {
+			uint16_t home = replay_slot_hash(b->slots[cur].kind,
+							 b->slots[cur].id,
+							 b->slots[cur].ts,
+							 b->slots[cur].token);
+			if (((uint16_t)(cur - home) & XKCP_REPLAY_HASH_MASK) >=
+			    ((uint16_t)(cur - hole) & XKCP_REPLAY_HASH_MASK)) {
+				b->slots[hole] = b->slots[cur];
+				b->ring[b->slots[hole].ring_pos] = hole;
+				hole = cur;
+			}
+			cur = (uint16_t)((cur + 1) & XKCP_REPLAY_HASH_MASK);
+		}
+		b->slots[hole].used = 0;
+		b->count--;
+
+		/* Recompute insert slot in case backward shift freed an earlier slot */
+		idx = replay_slot_hash(kind, id, ts, token);
+		while (b->slots[idx].used)
+			idx = (uint16_t)((idx + 1) & XKCP_REPLAY_HASH_MASK);
+	}
+
+	rpos = (uint16_t)((b->ring_head + b->count) % XKCP_REPLAY_BUCKET_CAP);
+	b->slots[idx].kind = kind;
+	b->slots[idx].id = id;
+	b->slots[idx].ts = ts;
+	memcpy(b->slots[idx].token, token, XKCP_AUTH_TOKEN_LEN);
+	b->slots[idx].used = 1;
+	b->slots[idx].ring_pos = rpos;
+	b->ring[rpos] = idx;
+	b->count++;
+
+	return 0;
+}
+
+int xkcp_auth_verify_replay_ex(struct xkcp_replay_cache *rc,
+			       const char *key, uint32_t conv, const char *host,
+			       uint16_t port, const uint8_t *ts,
+			       const uint8_t *token, uint32_t now_sec,
+			       int allow_static)
+{
+	if (xkcp_auth_verify_internal(key, conv, host, port, ts, token,
+				      now_sec, allow_static) < 0)
+		return -1;
+	if (rc && xkcp_replay_cache_check(rc, XKCP_REPLAY_TCP_CONNECT, conv,
+					  get_le32(ts), token, now_sec) < 0)
+		return -1;
+	return 0;
+}
+
+int xkcp_auth_verify_replay(struct xkcp_replay_cache *rc,
+			    const char *key, uint32_t conv, const char *host,
+			    uint16_t port, const uint8_t *ts,
+			    const uint8_t *token, uint32_t now_sec)
+{
+	return xkcp_auth_verify_replay_ex(rc, key, conv, host, port, ts, token,
+					  now_sec, 0);
 }

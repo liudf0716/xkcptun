@@ -99,7 +99,7 @@ static inline int xkcp_proto_serialize_addr(const char *host, uint8_t *out,
  */
 static inline int xkcp_proto_encode_header(char *buf, size_t buflen, const char *host, uint16_t port)
 {
-	if (!buf || !host || buflen < 8)
+	if (!buf || !host || port == 0 || buflen < 8)
 		return -1;
 
 	struct xkcp_hdr_prefix *hdr = (struct xkcp_hdr_prefix *)buf;
@@ -155,15 +155,24 @@ static inline int xkcp_proto_decode_header_ex(const char *buf, size_t buflen,
 					      const uint8_t **ts_out,
 					      const uint8_t **token_out)
 {
-	if (!buf || buflen < sizeof(struct xkcp_hdr_prefix))
+	if (!buf || buflen == 0)
 		return 0;
+
+	if (buflen < sizeof(struct xkcp_hdr_prefix)) {
+		if ((uint8_t)buf[0] == XKCP_PROTO_MAGIC_0 &&
+		    (buflen == 1 || (uint8_t)buf[1] == XKCP_PROTO_MAGIC_1))
+			return -1; /* Truncated 'X'/'XK' prefix */
+		return 0;
+	}
 
 	const struct xkcp_hdr_prefix *hdr = (const struct xkcp_hdr_prefix *)buf;
 	if (hdr->magic[0] != XKCP_PROTO_MAGIC_0 ||
-	    hdr->magic[1] != XKCP_PROTO_MAGIC_1 ||
-	    (hdr->ver != XKCP_PROTO_VER_1 && hdr->ver != XKCP_PROTO_VER_2) ||
-	    hdr->cmd != XKCP_CMD_CONNECT) {
+	    hdr->magic[1] != XKCP_PROTO_MAGIC_1) {
 		return 0; /* Not a dynamic destination header */
+	}
+	if ((hdr->ver != XKCP_PROTO_VER_1 && hdr->ver != XKCP_PROTO_VER_2) ||
+	    hdr->cmd != XKCP_CMD_CONNECT) {
+		return -1; /* Invalid XK header version or command */
 	}
 
 	if (ver_out) *ver_out = hdr->ver;
@@ -205,15 +214,18 @@ static inline int xkcp_proto_decode_header_ex(const char *buf, size_t buflen,
 		}
 		offset += dlen;
 	} else {
-		return 0; /* Unknown address type */
+		return -1; /* Unknown address type */
 	}
 
 	uint16_t nport;
 	memcpy(&nport, buf + offset, 2);
 	offset += 2;
 
+	uint16_t port = ntohs(nport);
+	if (port == 0 && hdr->ver < XKCP_PROTO_VER_2)
+		return -1;
 	if (port_out)
-		*port_out = ntohs(nport);
+		*port_out = port;
 
 	if (hdr->ver == XKCP_PROTO_VER_2) {
 		if (buflen < offset + XKCP_AUTH_TS_LEN + XKCP_AUTH_TOKEN_LEN)

@@ -403,6 +403,8 @@ int ikcp_setdeadlink(ikcpcb *kcp, int deadlink);
 
 int ikcp_rcvbuf_count(const ikcpcb *kcp);
 int ikcp_sndbuf_count(const ikcpcb *kcp);
+int ikcp_rcv_queued_bytes(const ikcpcb *kcp);
+int ikcp_rcv_head_info(const ikcpcb *kcp, IUINT32 *frg, IUINT32 *len);
 
 void ikcp_log(ikcpcb *kcp, int mask, const char *fmt, ...);
 

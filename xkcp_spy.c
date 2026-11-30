@@ -45,11 +45,13 @@ static void timeoutcb(evutil_socket_t fd, short what, void *arg)
 	event_base_loopexit(base, NULL);
 }
 
+#define XKCP_SPY_CHUNK_SIZE 4096
+
 static void eventcb(struct bufferevent *bev, short what, void *ctx)
 {
 	(void)bev;
 	struct event_base *base = ctx;
-	if (what & (BEV_EVENT_EOF|BEV_EVENT_ERROR)) {
+	if (what & (BEV_EVENT_EOF | BEV_EVENT_ERROR | BEV_EVENT_TIMEOUT)) {
 		event_base_loopexit(base, NULL);
 	}
 }
@@ -58,16 +60,14 @@ static void readcb(struct bufferevent *bev, void *ctx)
 {
 	(void)ctx;
 	struct evbuffer *input = bufferevent_get_input(bev);
-	int len = evbuffer_get_length(input);
+	char buf[XKCP_SPY_CHUNK_SIZE + 1];
 
-	if (len > 0) {
-		char *buf = malloc(len + 1);
-		if (buf) {
-			memset(buf, 0, len + 1);
-			evbuffer_remove(input, buf, len);
-			printf("%s", buf);
-			free(buf);
-		}
+	while (evbuffer_get_length(input) > 0) {
+		int n = evbuffer_remove(input, buf, XKCP_SPY_CHUNK_SIZE);
+		if (n <= 0)
+			break;
+		buf[n] = '\0';
+		printf("%s", buf);
 	}
 }
 
@@ -172,6 +172,7 @@ int main(int argc, char **argv)
 		exit(EXIT_FAILURE);
 	}
 
+	bufferevent_set_timeouts(bev, &timeout, &timeout);
 	bufferevent_setcb(bev, readcb, NULL, eventcb, base);
 	bufferevent_enable(bev, EV_READ|EV_WRITE);
 
@@ -191,7 +192,7 @@ int main(int argc, char **argv)
 	if (!param) {
 		bufferevent_write(bev, cmd, strlen(cmd));
 	} else {
-		int size = strlen(cmd) + strlen(param) + 2;
+		size_t size = strlen(cmd) + strlen(param) + 2;
 		char *input = malloc(size);
 		if (input) {
 			snprintf(input, size, "%s %s", cmd, param);

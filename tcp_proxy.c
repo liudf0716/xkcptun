@@ -44,33 +44,17 @@
 #include <unistd.h>
 #include <fcntl.h>
 
-static uint32_t next_conv_id = 0;
-
-static uint32_t seed_conv_prng(void)
-{
-	uint32_t seed = 0;
-	int fd = open("/dev/urandom", O_RDONLY);
-	if (fd >= 0) {
-		ssize_t n = read(fd, &seed, sizeof(seed));
-		close(fd);
-		if (n == (ssize_t)sizeof(seed) && seed != 0)
-			return seed;
-	}
-	seed = (uint32_t)time(NULL) ^ (uint32_t)getpid();
-	return seed ? seed : 1;
-}
-
 static uint32_t gen_conv_id(void *tunnel)
 {
 	uint32_t conv;
 
 	do {
-		if (next_conv_id == 0)
-			next_conv_id = seed_conv_prng();
-		next_conv_id = next_conv_id * 1103515245 + 12345;
-		conv = next_conv_id;
-	} while (conv == 0 || (conv & 0xFFFFU) == 0x5558U ||
-		 xkcp_find_task((IUINT32)conv, NULL, tunnel) != NULL);
+		conv = xkcp_random_u32();
+		uint16_t lo = (uint16_t)(conv & 0xFFFFU);
+		uint16_t hi = (uint16_t)((conv >> 16) & 0xFFFFU);
+		if (lo == 0x5558U || lo == 0x5855U || hi == 0x5558U || hi == 0x5855U)
+			continue;
+	} while (conv == 0 || xkcp_find_task((IUINT32)conv, NULL, tunnel) != NULL);
 
 	return conv;
 }
@@ -216,22 +200,28 @@ tcp_proxy_socks5_read_cb(struct bufferevent *bev, void *ctx)
 
 		evbuffer_drain(input, req_len);
 
+		/* Send authenticated dynamic target header to KCP */
+		char hdr_buf[XKCP_MAX_HDR_LEN];
+		int hlen = -1;
+		if (tunnel->param.key && tunnel->param.key[0] != '\0') {
+			hlen = xkcp_auth_encode_header(hdr_buf, sizeof(hdr_buf), thost, tport,
+						       tunnel->param.key, task->conv, (uint32_t)time(NULL));
+		} else if (tunnel->param.allow_legacy_unauth) {
+			hlen = xkcp_proto_encode_header(hdr_buf, sizeof(hdr_buf), thost, tport);
+		}
+		if (hlen <= 0) {
+			debug(LOG_ERR, "[%s] conv [%u] encode dynamic target [%s]:[%u] failed",
+			      tunnel->name, task->conv, thost, tport);
+			uint8_t err_rep[10] = {0x05, 0x01, 0x00, 0x01, 0,0,0,0, 0,0};
+			socks5_reject_and_close(bev, task, err_rep, sizeof(err_rep));
+			return;
+		}
 		/* Reply: Success (0x00), BND.ADDR 0.0.0.0:0 */
 		uint8_t succ_rep[10] = {0x05, 0x00, 0x00, 0x01, 0,0,0,0, 0,0};
 		bufferevent_write(bev, succ_rep, sizeof(succ_rep));
-
-		/* Send authenticated dynamic target header to KCP */
-		char hdr_buf[XKCP_MAX_HDR_LEN];
-		int hlen = xkcp_auth_encode_header(hdr_buf, sizeof(hdr_buf), thost, tport,
-						   tunnel->param.key, task->conv, (uint32_t)time(NULL));
-		if (hlen > 0) {
-			ikcp_send(task->kcp, hdr_buf, hlen);
-			debug(LOG_INFO, "[%s] conv [%u] SOCKS5 connected to target [%s]:[%u]",
-			      tunnel->name, task->conv, thost, tport);
-		} else {
-			debug(LOG_ERR, "[%s] conv [%u] encode dynamic target [%s]:[%u] failed",
-			      tunnel->name, task->conv, thost, tport);
-		}
+		ikcp_send(task->kcp, hdr_buf, hlen);
+		debug(LOG_INFO, "[%s] conv [%u] SOCKS5 connected to target [%s]:[%u]",
+		      tunnel->name, task->conv, thost, tport);
 		snprintf(task->target_host, sizeof(task->target_host), "%s", thost);
 		task->target_port = tport;
 
@@ -247,10 +237,6 @@ tcp_proxy_socks5_read_cb(struct bufferevent *bev, void *ctx)
 }
 
 #ifdef __linux__
-#include <linux/bpf.h>
-#include <sys/stat.h>
-#include <sys/syscall.h>
-
 struct xkcp_bpf_tcp_session_key {
 	uint32_t client_ip;
 	uint16_t client_port;
@@ -270,42 +256,18 @@ struct xkcp_bpf_tcp_session_val {
 	uint32_t reserved;
 };
 
+typedef char xkcp_assert_tcp_key_sz[(sizeof(struct xkcp_bpf_tcp_session_key) == 8) ? 1 : -1] __attribute__((unused));
+typedef char xkcp_assert_tcp_val_sz[(sizeof(struct xkcp_bpf_tcp_session_val) == 48) ? 1 : -1] __attribute__((unused));
+
 static int xkcp_lookup_xdns_tcp_session(struct in_addr client_ip, uint16_t client_port, struct sockaddr_in *orig_dst)
 {
-	static int bpf_map_fd = -1;
-	static ino_t bpf_map_ino = 0;
-	static time_t last_stat_ts = 0;
-	const char *paths[2] = {
-		"/sys/fs/bpf/tc/globals/xdns_tcp_sessions",
-		"/sys/fs/bpf/xdns_tcp_sessions"
+	static struct xkcp_bpf_map_cache cache = {
+		.fd = -1,
+		.map_name = "xdns_tcp_sessions",
+		.key_size = sizeof(struct xkcp_bpf_tcp_session_key),
+		.min_val_size = 16,
+		.max_val_size = sizeof(struct xkcp_bpf_tcp_session_val)
 	};
-
-	time_t now_ts = time(NULL);
-	if (bpf_map_fd < 0 || (now_ts - last_stat_ts) >= 5) {
-		last_stat_ts = now_ts;
-		struct stat st;
-		int found_path = -1;
-		for (int i = 0; i < 2; i++) {
-			if (stat(paths[i], &st) == 0) {
-				found_path = i;
-				break;
-			}
-		}
-		if (found_path >= 0 && (bpf_map_fd < 0 || st.st_ino != bpf_map_ino)) {
-			if (bpf_map_fd >= 0) {
-				close(bpf_map_fd);
-				bpf_map_fd = -1;
-			}
-			union bpf_attr attr;
-			memset(&attr, 0, sizeof(attr));
-			attr.pathname = (uint64_t)(uintptr_t)paths[found_path];
-			bpf_map_fd = syscall(__NR_bpf, BPF_OBJ_GET, &attr, sizeof(attr));
-			if (bpf_map_fd >= 0)
-				bpf_map_ino = st.st_ino;
-		}
-	}
-	if (bpf_map_fd < 0)
-		return -1;
 
 	struct xkcp_bpf_tcp_session_key key;
 	memset(&key, 0, sizeof(key));
@@ -313,13 +275,8 @@ static int xkcp_lookup_xdns_tcp_session(struct in_addr client_ip, uint16_t clien
 	key.client_port = client_port;
 
 	struct xkcp_bpf_tcp_session_val val;
-	union bpf_attr lookup_attr;
-	memset(&lookup_attr, 0, sizeof(lookup_attr));
-	lookup_attr.map_fd = bpf_map_fd;
-	lookup_attr.key = (uint64_t)(uintptr_t)&key;
-	lookup_attr.value = (uint64_t)(uintptr_t)&val;
-
-	if (syscall(__NR_bpf, BPF_MAP_LOOKUP_ELEM, &lookup_attr, sizeof(lookup_attr)) == 0) {
+	if (xkcp_bpf_map_lookup(&cache, &key, &val, sizeof(val)) == 0) {
+		memset(orig_dst, 0, sizeof(*orig_dst));
 		orig_dst->sin_family = AF_INET;
 		orig_dst->sin_addr.s_addr = val.orig_dst_ip;
 		orig_dst->sin_port = val.orig_dst_port;
@@ -397,7 +354,9 @@ tcp_proxy_accept_cb(struct evconnlistener *listener, evutil_socket_t fd,
 	struct sockaddr_in client_peer;
 	socklen_t plen = sizeof(client_peer);
 	int has_client_peer = 0;
-	if (getpeername(fd, (struct sockaddr *)&client_peer, &plen) == 0) {
+	if (getpeername(fd, (struct sockaddr *)&client_peer, &plen) == 0 &&
+	    plen >= (socklen_t)sizeof(client_peer) &&
+	    client_peer.sin_family == AF_INET) {
 		inet_ntop(AF_INET, &client_peer.sin_addr, task->client_host, sizeof(task->client_host));
 		task->client_port = ntohs(client_peer.sin_port);
 		has_client_peer = 1;
@@ -418,7 +377,10 @@ tcp_proxy_accept_cb(struct evconnlistener *listener, evutil_socket_t fd,
 
 	char thost[256] = "127.0.0.1";
 	uint16_t tport = (uint16_t)tunnel->param.target_port;
-	int need_header = (tunnel->param.dynamic_target || tunnel->param.target_port > 0 || is_redir);
+	int has_key = (tunnel->param.key && tunnel->param.key[0] != '\0');
+	int is_static_auth = (!is_redir && !tunnel->param.dynamic_target &&
+			      tport == 0 && has_key && !tunnel->param.allow_legacy_unauth);
+	int need_header = (tunnel->param.dynamic_target || tunnel->param.target_port > 0 || is_redir || is_static_auth);
 
 	if (is_redir) {
 		struct sockaddr_in orig_dst;
@@ -437,7 +399,8 @@ tcp_proxy_accept_cb(struct evconnlistener *listener, evutil_socket_t fd,
 		}
 #endif
 		/* 2. Fallback to Netfilter SO_ORIGINAL_DST */
-		if (!found && getsockopt(fd, SOL_IP, SO_ORIGINAL_DST, &orig_dst, &dlen) == 0) {
+		if (!found && getsockopt(fd, SOL_IP, SO_ORIGINAL_DST, &orig_dst, &dlen) == 0 &&
+		    dlen >= (socklen_t)sizeof(orig_dst) && orig_dst.sin_family == AF_INET) {
 			if (ntohs(orig_dst.sin_port) != (uint16_t)tunnel->param.local_port) {
 				inet_ntop(AF_INET, &orig_dst.sin_addr, thost, sizeof(thost));
 				tport = ntohs(orig_dst.sin_port);
@@ -459,15 +422,27 @@ tcp_proxy_accept_cb(struct evconnlistener *listener, evutil_socket_t fd,
 
 	if (need_header) {
 		char hdr_buf[XKCP_MAX_HDR_LEN];
-		int hlen = xkcp_auth_encode_header(hdr_buf, sizeof(hdr_buf), thost, tport,
-						   tunnel->param.key, conv, (uint32_t)time(NULL));
+		int hlen = -1;
+		if (is_static_auth) {
+			hlen = xkcp_auth_encode_static_header(hdr_buf, sizeof(hdr_buf),
+							      tunnel->param.key, conv, (uint32_t)time(NULL));
+		} else if (has_key) {
+			hlen = xkcp_auth_encode_header(hdr_buf, sizeof(hdr_buf), thost, tport,
+						       tunnel->param.key, conv, (uint32_t)time(NULL));
+		} else if (tunnel->param.allow_legacy_unauth) {
+			hlen = xkcp_proto_encode_header(hdr_buf, sizeof(hdr_buf), thost, tport);
+		}
 		if (hlen > 0) {
 			ikcp_send(kcp_client, hdr_buf, hlen);
-			debug(LOG_INFO, "[%s] conv [%u] sent authenticated dynamic target header [%s]:[%u]",
-			      tunnel->name, conv, thost, tport);
+			debug(LOG_INFO, "[%s] conv [%u] sent authenticated target header [%s]:[%u]",
+			      tunnel->name, conv, is_static_auth ? "0.0.0.0" : thost, tport);
 		} else {
-			debug(LOG_ERR, "[%s] conv [%u] encode dynamic target header [%s]:[%u] failed",
+			debug(LOG_ERR, "[%s] conv [%u] encode target header [%s]:[%u] failed, closing",
 			      tunnel->name, conv, thost, tport);
+			ikcp_release(kcp_client);
+			bufferevent_free(b_in);
+			free(task);
+			return;
 		}
 	}
 

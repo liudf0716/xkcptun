@@ -88,6 +88,8 @@ void xkcp_param_init(struct xkcp_param *param)
 	param->sock_buf = 16777216;
 	param->keepalive = 10;
 	param->conn_timeout = 60;
+	param->allow_legacy_udp = 1;
+	param->allow_legacy_unauth = 1;
 }
 
 void xkcp_param_clone(struct xkcp_param *dst, const struct xkcp_param *src)
@@ -196,7 +198,18 @@ static void parse_int_opt(toml_table_t *tab, const char *key1, const char *key2,
 	}
 }
 
-static void parse_tunnel_table(toml_table_t *tab, struct xkcp_param *param)
+static int table_has_int_or_bool(toml_table_t *tab, const char *key1, const char *key2)
+{
+	if (!tab) return 0;
+	if (toml_int_in(tab, key1).ok || toml_bool_in(tab, key1).ok)
+		return 1;
+	if (key2 && (toml_int_in(tab, key2).ok || toml_bool_in(tab, key2).ok))
+		return 1;
+	return 0;
+}
+
+static void parse_tunnel_table(toml_table_t *tab, struct xkcp_param *param,
+			       int infer_defaults, int has_global_dt)
 {
 	if (!tab || !param) return;
 
@@ -208,69 +221,68 @@ static void parse_tunnel_table(toml_table_t *tab, struct xkcp_param *param)
 	parse_string_opt(tab, "remote_addr", "remoteaddr", &param->remote_addr);
 	parse_int_opt(tab, "remote_port", "remoteport", &param->remote_port);
 
-	/* Dynamic destination options */
+	/* Dynamic destination options (alias parsed first so canonical key wins within same table,
+	 * while either key in a child [[tunnel]] overrides an inherited [global] value) */
+	parse_string_opt(tab, "target_host", "targethost", &param->target_addr);
 	parse_string_opt(tab, "target_addr", "targetaddr", &param->target_addr);
-	if (!param->target_addr)
-		parse_string_opt(tab, "target_host", "targethost", &param->target_addr);
 	parse_int_opt(tab, "target_port", "targetport", &param->target_port);
 	{
 		/* dynamic_target defaults to on whenever a target port is set,
-		 * unless the operator explicitly disabled it */
-		toml_datum_t dt = toml_int_in(tab, "dynamic_target");
-		if (!dt.ok) dt = toml_int_in(tab, "dynamictarget");
-		if (!dt.ok) dt = toml_bool_in(tab, "dynamic_target");
-		if (!dt.ok) dt = toml_bool_in(tab, "dynamictarget");
-		if (!dt.ok)
+		 * unless the operator explicitly configured it in this table or [global]. */
+		if (table_has_int_or_bool(tab, "dynamic_target", "dynamictarget")) {
+			parse_int_opt(tab, "dynamic_target", "dynamictarget", &param->dynamic_target);
+		} else if (infer_defaults && !has_global_dt) {
 			param->dynamic_target = param->target_port > 0 ? 1 : 0;
+		}
 	}
-	parse_int_opt(tab, "dynamic_target", "dynamictarget", &param->dynamic_target);
 
 	/* target-only tunnels target the server's own loopback (classic usage) */
-	if (!param->target_addr && param->target_port > 0)
+	if (infer_defaults && !param->target_addr && param->target_port > 0)
 		param->target_addr = strdup("127.0.0.1");
 
 	parse_string_opt(tab, "proto", "protocol", &param->proto);
 	parse_string_opt(tab, "proxy_type", "proxytype", &param->proxy_type);
 
-	/* UDP supports 'forward' (fixed target) and 'redir' (xdns-bpf dynamic target).
-	 * 'both' / 'tcp+udp' / 'all' spawns both TCP and UDP on the same local_port. */
-	if (param->proto &&
-	    (!strcasecmp(param->proto, "both") ||
-	     !strcasecmp(param->proto, "tcp+udp") ||
-	     !strcasecmp(param->proto, "all"))) {
-		if (!param->proxy_type) {
-			param->proxy_type = strdup(param->target_port > 0 ? "forward" : "redir");
-		}
-		if (!strcasecmp(param->proxy_type, "redir")) {
+	if (infer_defaults) {
+		/* UDP supports 'forward' (fixed target) and 'redir' (xdns-bpf dynamic target).
+		 * 'both' / 'tcp+udp' / 'all' spawns both TCP and UDP on the same local_port. */
+		if (param->proto &&
+		    (!strcasecmp(param->proto, "both") ||
+		     !strcasecmp(param->proto, "tcp+udp") ||
+		     !strcasecmp(param->proto, "all"))) {
+			if (!param->proxy_type) {
+				param->proxy_type = strdup(param->target_port > 0 ? "forward" : "redir");
+			}
+			if (param->proxy_type && !strcasecmp(param->proxy_type, "redir")) {
+				param->dynamic_target = 1;
+			}
+		} else if (param->proto && !strcasecmp(param->proto, "udp")) {
+			if (param->proxy_type && !strcasecmp(param->proxy_type, "redir")) {
+				param->dynamic_target = 1;
+			} else if (param->proxy_type && strcasecmp(param->proxy_type, "forward") != 0) {
+				debug(LOG_WARNING, "[%s] UDP only supports 'forward' or 'redir' proxy mode; correcting proxy_type from [%s] to 'forward'",
+				      param->name ? param->name : "tunnel", param->proxy_type);
+				free(param->proxy_type);
+				param->proxy_type = strdup("forward");
+			} else if (!param->proxy_type) {
+				param->proxy_type = strdup("forward");
+			}
+		} else if (param->proxy_type &&
+		    (!strcasecmp(param->proxy_type, "socks5") ||
+		     !strcasecmp(param->proxy_type, "redir"))) {
 			param->dynamic_target = 1;
-		}
-	} else if (param->proto && !strcasecmp(param->proto, "udp")) {
-		if (param->proxy_type && !strcasecmp(param->proxy_type, "redir")) {
-			param->dynamic_target = 1;
-		} else if (param->proxy_type && strcasecmp(param->proxy_type, "forward") != 0) {
-			debug(LOG_WARNING, "[%s] UDP only supports 'forward' or 'redir' proxy mode; correcting proxy_type from [%s] to 'forward'",
-			      param->name ? param->name : "tunnel", param->proxy_type);
-			free(param->proxy_type);
-			param->proxy_type = strdup("forward");
 		} else if (!param->proxy_type) {
-			param->proxy_type = strdup("forward");
-		}
-	} else if (param->proxy_type &&
-	    (!strcasecmp(param->proxy_type, "socks5") ||
-	     !strcasecmp(param->proxy_type, "redir"))) {
-		param->dynamic_target = 1;
-	} else if (!param->proxy_type) {
-		if (param->target_port > 0) {
-			param->proxy_type = strdup("forward");
-		} else {
-			param->proxy_type = strdup("redir");
-			param->dynamic_target = 1;
+			if (param->target_port > 0) {
+				param->proxy_type = strdup("forward");
+			} else {
+				param->proxy_type = strdup("redir");
+				param->dynamic_target = 1;
+			}
 		}
 	}
 
+	parse_string_opt(tab, "socks5_proxy", "socks5proxy", &param->egress_proxy);
 	parse_string_opt(tab, "egress_proxy", "egressproxy", &param->egress_proxy);
-	if (!param->egress_proxy)
-		parse_string_opt(tab, "socks5_proxy", "socks5proxy", &param->egress_proxy);
 	parse_int_opt(tab, "egress_fallback_direct", "egressfallbackdirect", &param->egress_fallback_direct);
 
 	parse_string_opt(tab, "key", NULL, &param->key);
@@ -300,6 +312,8 @@ static void parse_tunnel_table(toml_table_t *tab, struct xkcp_param *param)
 	parse_int_opt(tab, "sock_buf", "sockbuf", &param->sock_buf);
 	parse_int_opt(tab, "keepalive", NULL, &param->keepalive);
 	parse_int_opt(tab, "conn_timeout", "conntimeout", &param->conn_timeout);
+	parse_int_opt(tab, "allow_legacy_udp", "allowlegacyudp", &param->allow_legacy_udp);
+	parse_int_opt(tab, "allow_legacy_unauth", "allowlegacyunauth", &param->allow_legacy_unauth);
 
 	xkcp_apply_mode_param(param);
 }
@@ -325,6 +339,7 @@ int xkcp_parse_param(const char *filename)
 
 	/* 1. Parse [global] section if present: parses daemon/syslog/mon_port + common KCP/server parameters */
 	toml_table_t *global_tab = toml_table_in(root, "global");
+	int has_global_dt = 0;
 	if (global_tab) {
 		parse_int_opt(global_tab, "syslog", NULL, &config.syslog);
 		parse_int_opt(global_tab, "mon_port", "monport", &config.mon_port);
@@ -332,16 +347,10 @@ int xkcp_parse_param(const char *filename)
 		parse_int_opt(global_tab, "debug", NULL, &dbglvl);
 		if (dbglvl >= 0) debugconf.debuglevel = dbglvl;
 
-		/* Also populate default config.param from [global] */
-		parse_tunnel_table(global_tab, &config.param);
-		/* Do not let [global] auto-inferred proxy_type bleed into child [[tunnel]] blocks
-		 * unless [global] explicitly specified proxy_type. */
-		if (!toml_string_in(global_tab, "proxy_type").ok &&
-		    !toml_string_in(global_tab, "proxytype").ok) {
-			free(config.param.proxy_type);
-			config.param.proxy_type = NULL;
-			config.param.dynamic_target = 0;
-		}
+		has_global_dt = table_has_int_or_bool(global_tab, "dynamic_target", "dynamictarget");
+
+		/* Also populate default config.param from [global] without inferring proxy_type */
+		parse_tunnel_table(global_tab, &config.param, 0, 0);
 	}
 
 	/* 2. Check for [[tunnel]] or [[client]] or [[server]] array of tables */
@@ -362,7 +371,7 @@ int xkcp_parse_param(const char *filename)
 			/* Clone settings from [global] template */
 			xkcp_param_clone(&config.tunnels[i], &config.param);
 			toml_table_t *tt = toml_table_at(tunnels_arr, i);
-			parse_tunnel_table(tt, &config.tunnels[i]);
+			parse_tunnel_table(tt, &config.tunnels[i], 1, has_global_dt);
 			if (!config.tunnels[i].name) {
 				char auto_name[32];
 				snprintf(auto_name, sizeof(auto_name), "tunnel_%d", i + 1);
@@ -371,7 +380,7 @@ int xkcp_parse_param(const char *filename)
 		}
 	} else {
 		/* 3. Fallback: Parse root table directly as single-tunnel configuration */
-		parse_tunnel_table(root, &config.param);
+		parse_tunnel_table(root, &config.param, 1, has_global_dt);
 		if (!config.param.name)
 			config.param.name = strdup("default");
 		config.num_tunnels = 1;

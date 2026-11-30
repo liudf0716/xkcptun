@@ -52,6 +52,7 @@ After=network.target
 [Service]
 Type=simple
 User=root
+LimitNOFILE=65535
 ExecStart=/usr/local/bin/xkcp_server -c /etc/xkcptun/server.toml -f
 Restart=always
 RestartSec=5
@@ -150,6 +151,7 @@ After=network.target
 [Service]
 Type=simple
 User=root
+LimitNOFILE=65535
 ExecStart=/usr/local/bin/xkcp_client -c /etc/xkcptun/client.toml -f
 Restart=always
 RestartSec=5
