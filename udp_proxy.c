@@ -9,6 +9,7 @@
 #include <sys/socket.h>
 #ifdef __linux__
 #include <linux/bpf.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #endif
 
@@ -35,14 +36,35 @@ struct xkcp_bpf_udp_nat_val {
 static int xkcp_lookup_xdns_udp_session(struct in_addr client_ip, uint16_t mapped_sport, struct sockaddr_in *orig_dst)
 {
 	static int bpf_map_fd = -1;
-	if (bpf_map_fd < 0) {
-		union bpf_attr attr;
-		memset(&attr, 0, sizeof(attr));
-		attr.pathname = (uint64_t)(uintptr_t)"/sys/fs/bpf/xdns_udp_rev_map";
-		bpf_map_fd = syscall(__NR_bpf, BPF_OBJ_GET, &attr, sizeof(attr));
-		if (bpf_map_fd < 0) {
-			attr.pathname = (uint64_t)(uintptr_t)"/sys/fs/bpf/tc/globals/xdns_udp_rev_map";
+	static ino_t bpf_map_ino = 0;
+	static time_t last_stat_ts = 0;
+	const char *paths[2] = {
+		"/sys/fs/bpf/tc/globals/xdns_udp_rev_map",
+		"/sys/fs/bpf/xdns_udp_rev_map"
+	};
+
+	time_t now_ts = time(NULL);
+	if (bpf_map_fd < 0 || (now_ts - last_stat_ts) >= 5) {
+		last_stat_ts = now_ts;
+		struct stat st;
+		int found_path = -1;
+		for (int i = 0; i < 2; i++) {
+			if (stat(paths[i], &st) == 0) {
+				found_path = i;
+				break;
+			}
+		}
+		if (found_path >= 0 && (bpf_map_fd < 0 || st.st_ino != bpf_map_ino)) {
+			if (bpf_map_fd >= 0) {
+				close(bpf_map_fd);
+				bpf_map_fd = -1;
+			}
+			union bpf_attr attr;
+			memset(&attr, 0, sizeof(attr));
+			attr.pathname = (uint64_t)(uintptr_t)paths[found_path];
 			bpf_map_fd = syscall(__NR_bpf, BPF_OBJ_GET, &attr, sizeof(attr));
+			if (bpf_map_fd >= 0)
+				bpf_map_ino = st.st_ino;
 		}
 	}
 	if (bpf_map_fd < 0)
@@ -115,7 +137,9 @@ static void udp_proxy_read_cb(evutil_socket_t fd, short what, void *arg)
 		const char *target_host = tunnel->param.target_addr ? tunnel->param.target_addr : "127.0.0.1";
 		uint16_t target_port = tunnel->param.target_port > 0 ? (uint16_t)tunnel->param.target_port : 53;
 
-		if (tunnel->param.proxy_type && strcasecmp(tunnel->param.proxy_type, "redir") == 0) {
+		if (tunnel->param.proxy_type &&
+		    (strcasecmp(tunnel->param.proxy_type, "redir") == 0 ||
+		     strcasecmp(tunnel->param.proxy_type, "transparent") == 0)) {
 #ifdef __linux__
 			struct sockaddr_in orig_dst;
 			if (xkcp_lookup_xdns_udp_session(client_sa.sin_addr, client_sa.sin_port, &orig_dst) == 0) {

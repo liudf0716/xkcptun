@@ -69,7 +69,8 @@ static uint32_t gen_conv_id(void *tunnel)
 			next_conv_id = seed_conv_prng();
 		next_conv_id = next_conv_id * 1103515245 + 12345;
 		conv = next_conv_id;
-	} while (conv == 0 || xkcp_find_task((IUINT32)conv, NULL, tunnel) != NULL);
+	} while (conv == 0 || (conv & 0xFFFFU) == 0x5558U ||
+		 xkcp_find_task((IUINT32)conv, NULL, tunnel) != NULL);
 
 	return conv;
 }
@@ -247,6 +248,7 @@ tcp_proxy_socks5_read_cb(struct bufferevent *bev, void *ctx)
 
 #ifdef __linux__
 #include <linux/bpf.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 
 struct xkcp_bpf_tcp_session_key {
@@ -260,19 +262,46 @@ struct xkcp_bpf_tcp_session_val {
 	uint16_t orig_dst_port;
 	uint16_t pad;
 	uint64_t timestamp;
+	uint64_t packets;
+	uint64_t bytes;
+	uint32_t cur_s_bytes;
+	uint32_t prev_s_bytes;
+	uint32_t est_slot;
+	uint32_t reserved;
 };
 
 static int xkcp_lookup_xdns_tcp_session(struct in_addr client_ip, uint16_t client_port, struct sockaddr_in *orig_dst)
 {
 	static int bpf_map_fd = -1;
-	if (bpf_map_fd < 0) {
-		union bpf_attr attr;
-		memset(&attr, 0, sizeof(attr));
-		attr.pathname = (uint64_t)(uintptr_t)"/sys/fs/bpf/xdns_tcp_sessions";
-		bpf_map_fd = syscall(__NR_bpf, BPF_OBJ_GET, &attr, sizeof(attr));
-		if (bpf_map_fd < 0) {
-			attr.pathname = (uint64_t)(uintptr_t)"/sys/fs/bpf/tc/globals/xdns_tcp_sessions";
+	static ino_t bpf_map_ino = 0;
+	static time_t last_stat_ts = 0;
+	const char *paths[2] = {
+		"/sys/fs/bpf/tc/globals/xdns_tcp_sessions",
+		"/sys/fs/bpf/xdns_tcp_sessions"
+	};
+
+	time_t now_ts = time(NULL);
+	if (bpf_map_fd < 0 || (now_ts - last_stat_ts) >= 5) {
+		last_stat_ts = now_ts;
+		struct stat st;
+		int found_path = -1;
+		for (int i = 0; i < 2; i++) {
+			if (stat(paths[i], &st) == 0) {
+				found_path = i;
+				break;
+			}
+		}
+		if (found_path >= 0 && (bpf_map_fd < 0 || st.st_ino != bpf_map_ino)) {
+			if (bpf_map_fd >= 0) {
+				close(bpf_map_fd);
+				bpf_map_fd = -1;
+			}
+			union bpf_attr attr;
+			memset(&attr, 0, sizeof(attr));
+			attr.pathname = (uint64_t)(uintptr_t)paths[found_path];
 			bpf_map_fd = syscall(__NR_bpf, BPF_OBJ_GET, &attr, sizeof(attr));
+			if (bpf_map_fd >= 0)
+				bpf_map_ino = st.st_ino;
 		}
 	}
 	if (bpf_map_fd < 0)

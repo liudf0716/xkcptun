@@ -246,7 +246,9 @@ static void parse_tunnel_table(toml_table_t *tab, struct xkcp_param *param)
 			param->dynamic_target = 1;
 		}
 	} else if (param->proto && !strcasecmp(param->proto, "udp")) {
-		if (param->proxy_type && !strcasecmp(param->proxy_type, "redir")) {
+		if (param->proxy_type &&
+		    (!strcasecmp(param->proxy_type, "redir") ||
+		     !strcasecmp(param->proxy_type, "transparent"))) {
 			param->dynamic_target = 1;
 		} else if (param->proxy_type && strcasecmp(param->proxy_type, "forward") != 0) {
 			debug(LOG_WARNING, "[%s] UDP only supports 'forward' or 'redir' proxy mode; correcting proxy_type from [%s] to 'forward'",
@@ -336,6 +338,14 @@ int xkcp_parse_param(const char *filename)
 
 		/* Also populate default config.param from [global] */
 		parse_tunnel_table(global_tab, &config.param);
+		/* Do not let [global] auto-inferred proxy_type bleed into child [[tunnel]] blocks
+		 * unless [global] explicitly specified proxy_type. */
+		if (!toml_string_in(global_tab, "proxy_type").ok &&
+		    !toml_string_in(global_tab, "proxytype").ok) {
+			free(config.param.proxy_type);
+			config.param.proxy_type = NULL;
+			config.param.dynamic_target = 0;
+		}
 	}
 
 	/* 2. Check for [[tunnel]] or [[client]] or [[server]] array of tables */

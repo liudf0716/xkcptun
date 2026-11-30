@@ -279,9 +279,8 @@ int xkcp_auth_verify(const char *key, uint32_t conv, const char *host,
 
 	t = get_le32(ts);
 	{
-		int32_t diff = (int32_t)(now_sec - t);
-		if (diff < 0) diff = -diff;
-		if (diff > (int32_t)XKCP_AUTH_WINDOW_SEC)
+		uint32_t diff = (now_sec >= t) ? (now_sec - t) : (t - now_sec);
+		if (diff > (uint32_t)XKCP_AUTH_WINDOW_SEC)
 			return -1;
 	}
 

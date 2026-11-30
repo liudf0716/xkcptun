@@ -494,6 +494,8 @@ static void grp_deliver_shard(struct fec_conn *c, struct fec_grp *g, int j,
 	uint16_t plen;
 
 	(void)c;
+	if (!g->shard[j] || g->slen[j] < FEC_LEN_PREFIX)
+		return;
 	plen = (uint16_t)((g->shard[j][0] << 8) | g->shard[j][1]);
 	if (plen > 0 && plen + FEC_LEN_PREFIX <= g->slen[j])
 		out(user, (const char *)g->shard[j] + FEC_LEN_PREFIX, plen);
@@ -511,13 +513,18 @@ static void grp_finish(struct fec_conn *c, struct fec_grp *g,
 	uint8_t *M, *rhs;
 
 	for (j = 0; j < c->k; j++) {
-		if (g->bitmap & ((uint64_t)1 << j))
+		if (g->bitmap & ((uint64_t)1 << j)) {
+			if (g->slen[j] > width)
+				width = g->slen[j];
 			continue;
+		}
 		missing[m++] = j;
 	}
 	for (j = c->k; j < c->n; j++)
 		if (g->bitmap & ((uint64_t)1 << j)) {
 			par_rows[np++] = j - c->k;
+			if (g->slen[j] > width)
+				width = g->slen[j];
 			if (g->olen[j] > width)
 				width = g->olen[j];	/* parity carries group width */
 		}
@@ -537,23 +544,28 @@ static void grp_finish(struct fec_conn *c, struct fec_grp *g,
 
 	for (a = 0; a < m; a++) {
 		int pr = par_rows[a];
+		int pslen = g->slen[c->k + pr];
+		if (pslen > width) pslen = width;
 		memset(rhs + (size_t)a * width, 0, width);
 		for (b = 0; b < m; b++)
 			M[a * m + b] = c->coef[pr * c->k + missing[b]];
 		/* subtract received data contribution from parity */
 		for (j = 0; j < c->k; j++) {
 			uint8_t cf;
+			int dslen;
 			if (!(g->bitmap & ((uint64_t)1 << j)))
 				continue;
 			cf = c->coef[pr * c->k + j];
 			if (!cf)
 				continue;
-			for (w = 0; w < g->slen[j]; w++)
+			dslen = g->slen[j];
+			if (dslen > width) dslen = width;
+			for (w = 0; w < dslen; w++)
 				rhs[(size_t)a * width + w] ^=
 					gmul(cf, g->shard[j][w]);
 		}
 		/* xor in the parity payload itself */
-		for (w = 0; w < width; w++)
+		for (w = 0; w < pslen; w++)
 			rhs[(size_t)a * width + w] ^= g->shard[c->k + pr][w];
 	}
 
