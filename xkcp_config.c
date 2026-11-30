@@ -88,8 +88,8 @@ void xkcp_param_init(struct xkcp_param *param)
 	param->sock_buf = 16777216;
 	param->keepalive = 10;
 	param->conn_timeout = 60;
-	param->allow_legacy_udp = 1;
-	param->allow_legacy_unauth = 1;
+	param->allow_legacy_udp = 0;
+	param->allow_legacy_unauth = 0;
 }
 
 void xkcp_param_clone(struct xkcp_param *dst, const struct xkcp_param *src)
