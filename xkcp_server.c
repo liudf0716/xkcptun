@@ -493,7 +493,7 @@ static void server_handle_packet(struct xkcp_tunnel *tunnel, const int xkcpfd,
 				 struct event_base *base, char *buf, int nrecv,
 				 struct sockaddr_in *from, int from_len)
 {
-	if (xkcp_udp_is_req_pkt(buf, nrecv, tunnel->param.allow_legacy_udp)) {
+	if (xkcp_udp_is_req_pkt(buf, nrecv)) {
 		udp_server_handle_packet(tunnel, xkcpfd, base, buf, nrecv, from, from_len);
 		return;
 	}
@@ -685,6 +685,7 @@ int server_main_loop(void)
 
 		snprintf(tunnel->name, sizeof(tunnel->name), "%s", p->name ? p->name : "default");
 		xkcp_param_clone(&tunnel->param, p);
+		xkcp_warn_default_key(tunnel->name, tunnel->param.key);
 		tunnel->base = base;
 		tunnel->mgr = &mgr;
 		tunnel->xkcp_fd = -1;

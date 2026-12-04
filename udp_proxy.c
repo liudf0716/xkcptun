@@ -227,12 +227,11 @@ static void udp_proxy_read_cb(evutil_socket_t fd, short what, void *arg)
 			client_session_touch_lru(tunnel, session);
 		}
 
-		int enc_len = xkcp_udp_encode_req_ex(enc_buf, sizeof(enc_buf),
-						     session->session_id,
-						     target_host, target_port,
-						     tunnel->param.key,
-						     tunnel->param.allow_legacy_udp,
-						     buf, nrecv);
+		int enc_len = xkcp_udp_encode_req(enc_buf, sizeof(enc_buf),
+						  session->session_id,
+						  target_host, target_port,
+						  tunnel->param.key,
+						  buf, nrecv);
 		if (enc_len > 0) {
 			xkcp_send_tunnel_packet(tunnel->xkcp_fd, &tunnel->client_proxy_param.sockaddr,
 						tunnel->client_fec, enc_buf, enc_len, tunnel);
@@ -317,7 +316,7 @@ void udp_proxy_handle_server_packet(struct xkcp_tunnel *tunnel, const char *buf,
 	size_t payload_len = 0;
 
 	if (xkcp_udp_decode_resp_ex(buf, nrecv, &session_id,
-				    tunnel->param.key, tunnel->param.allow_legacy_udp,
+				    tunnel->param.key,
 				    tunnel->replay_cache,
 				    &payload, &payload_len) != 0)
 		return;

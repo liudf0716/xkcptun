@@ -64,7 +64,7 @@ static int client_is_udp_tunnel(const struct xkcp_tunnel *tunnel)
 static void client_handle_packet(struct xkcp_tunnel *tunnel, char *buf, int nrecv)
 {
 	if (client_is_udp_tunnel(tunnel)) {
-		if (xkcp_udp_is_resp_pkt(buf, nrecv, tunnel->param.allow_legacy_udp))
+		if (xkcp_udp_is_resp_pkt(buf, nrecv))
 			udp_proxy_handle_server_packet(tunnel, buf, nrecv);
 		return;
 	}
@@ -218,6 +218,7 @@ static int create_tunnel_instance(struct event_base *base, struct xkcp_manager *
 	}
 	tunnel->base = base;
 	tunnel->mgr = mgr;
+	xkcp_warn_default_key(tunnel->name, tunnel->param.key);
 	tunnel->xkcp_fd = -1;
 	tunnel->udp_local_fd = -1;
 	iqueue_init(&tunnel->client_task_list);

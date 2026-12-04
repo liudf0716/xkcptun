@@ -18,7 +18,6 @@ struct udp_server_session {
 	int target_family;
 	char target_host[256];
 	uint16_t target_port;
-	uint8_t proto_ver;
 	int replied;
 	int target_fd;
 	struct event *target_ev;

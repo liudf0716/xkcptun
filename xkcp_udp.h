@@ -11,7 +11,6 @@
 
 #define XKCP_UDP_MAGIC_0        'X'
 #define XKCP_UDP_MAGIC_1        'U'
-#define XKCP_UDP_VER            0x01
 #define XKCP_UDP_VER_V2         0x02
 
 #define XKCP_UDP_CMD_REQ        0x01    /* Client -> Server: UDP payload with target */
@@ -25,7 +24,7 @@
 /* Fixed prefix for client request */
 struct xkcp_udp_req_hdr {
 	uint8_t  magic[2];      /* 'X', 'U' */
-	uint8_t  ver;           /* 0x01 or 0x02 */
+	uint8_t  ver;           /* 0x02 (XKCP_UDP_VER_V2) */
 	uint8_t  cmd;           /* 0x01 (XKCP_UDP_CMD_REQ) */
 	uint32_t session_id;    /* Session identifier allocated by client */
 	uint8_t  atype;         /* 0x01 IPv4, 0x03 Domain, 0x04 IPv6 */
@@ -34,7 +33,7 @@ struct xkcp_udp_req_hdr {
 /* Fixed prefix for server response */
 struct xkcp_udp_resp_hdr {
 	uint8_t  magic[2];      /* 'X', 'U' */
-	uint8_t  ver;           /* 0x01 or 0x02 */
+	uint8_t  ver;           /* 0x02 (XKCP_UDP_VER_V2) */
 	uint8_t  cmd;           /* 0x02 (XKCP_UDP_CMD_RESP) */
 	uint32_t session_id;    /* Session identifier matching the request */
 };
@@ -55,41 +54,22 @@ static inline uint32_t xkcp_udp_get_le32(const uint8_t *p)
 	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-static inline int xkcp_udp_ver_allowed(uint8_t ver, int allow_legacy_udp)
-{
-	return ver == XKCP_UDP_VER_V2 ||
-	       (ver == XKCP_UDP_VER && allow_legacy_udp);
-}
-
-static inline int xkcp_udp_is_req_pkt(const char *buf, int nrecv,
-				      int allow_legacy_udp)
+static inline int xkcp_udp_is_req_pkt(const char *buf, int nrecv)
 {
 	return buf && nrecv >= (int)sizeof(struct xkcp_udp_req_hdr) &&
 	       (uint8_t)buf[0] == XKCP_UDP_MAGIC_0 &&
 	       (uint8_t)buf[1] == XKCP_UDP_MAGIC_1 &&
-	       xkcp_udp_ver_allowed((uint8_t)buf[2], allow_legacy_udp) &&
+	       (uint8_t)buf[2] == XKCP_UDP_VER_V2 &&
 	       (uint8_t)buf[3] == XKCP_UDP_CMD_REQ;
 }
 
-static inline int xkcp_udp_is_resp_pkt(const char *buf, int nrecv,
-				       int allow_legacy_udp)
+static inline int xkcp_udp_is_resp_pkt(const char *buf, int nrecv)
 {
 	return buf && nrecv >= (int)sizeof(struct xkcp_udp_resp_hdr) &&
 	       (uint8_t)buf[0] == XKCP_UDP_MAGIC_0 &&
 	       (uint8_t)buf[1] == XKCP_UDP_MAGIC_1 &&
-	       xkcp_udp_ver_allowed((uint8_t)buf[2], allow_legacy_udp) &&
+	       (uint8_t)buf[2] == XKCP_UDP_VER_V2 &&
 	       (uint8_t)buf[3] == XKCP_UDP_CMD_RESP;
-}
-
-static inline int xkcp_udp_select_ver(const char *key, int allow_legacy_udp,
-				      int *has_key_out)
-{
-	int has_key = (key && key[0] != '\0');
-	if (has_key_out)
-		*has_key_out = has_key;
-	if (!has_key && !allow_legacy_udp)
-		return -1;
-	return (has_key && !allow_legacy_udp) ? XKCP_UDP_VER_V2 : XKCP_UDP_VER;
 }
 
 static inline void xkcp_udp_write_v2_auth(char *dst, uint32_t ts,
@@ -146,64 +126,37 @@ static inline size_t xkcp_udp_write_addr(char *dst, const char *target_host,
 	return 1 + enc->host_len;
 }
 
-static inline size_t xkcp_udp_req_auth_len(uint8_t ver, int has_key)
-{
-	if (ver == XKCP_UDP_VER_V2)
-		return XKCP_AUTH_TS_LEN + XKCP_AUTH_NONCE_LEN + XKCP_AUTH_TOKEN_LEN;
-	if (has_key)
-		return XKCP_AUTH_TS_LEN + XKCP_AUTH_TOKEN_LEN;
-	return 0;
-}
-
-static inline int xkcp_udp_encode_req_auth(char *dst, uint8_t ver, int has_key,
+static inline int xkcp_udp_encode_req_auth(char *dst,
 					   const char *key, uint32_t session_id,
 					   const char *target_host, uint16_t target_port,
 					   const char *payload, size_t payload_len)
 {
 	uint8_t digest[32];
+	uint32_t now_ts = (uint32_t)time(NULL);
+	uint32_t nonce = xkcp_auth_nonce32();
 
-	if (ver == XKCP_UDP_VER_V2) {
-		uint32_t now_ts = (uint32_t)time(NULL);
-		uint32_t nonce = xkcp_auth_nonce32();
-		if (xkcp_auth_udp_req_digest(key, session_id, now_ts, nonce,
-					     target_host, target_port,
-					     payload, payload_len, digest) < 0)
-			return -1;
-		xkcp_udp_write_v2_auth(dst, now_ts, nonce, digest);
-		return XKCP_AUTH_TS_LEN + XKCP_AUTH_NONCE_LEN + XKCP_AUTH_TOKEN_LEN;
-	}
-	if (has_key) {
-		uint32_t now_ts = (uint32_t)time(NULL);
-		if (xkcp_auth_digest(key, session_id, now_ts, target_host,
-				     target_port, digest) < 0)
-			return -1;
-		xkcp_udp_put_le32((uint8_t *)dst, now_ts);
-		memcpy(dst + XKCP_AUTH_TS_LEN, digest, XKCP_AUTH_TOKEN_LEN);
-		return XKCP_AUTH_TS_LEN + XKCP_AUTH_TOKEN_LEN;
-	}
-	return 0;
+	if (xkcp_auth_udp_req_digest(key, session_id, now_ts, nonce,
+				     target_host, target_port,
+				     payload, payload_len, digest) < 0)
+		return -1;
+	xkcp_udp_write_v2_auth(dst, now_ts, nonce, digest);
+	return XKCP_AUTH_TS_LEN + XKCP_AUTH_NONCE_LEN + XKCP_AUTH_TOKEN_LEN;
 }
 
 /*
- * Encode a client UDP tunnel request datagram into buf.
- * Emits XKCP_UDP_VER_V2 when key is non-empty; rejects empty key and port == 0
- * unless allow_legacy_udp is non-zero (for empty-key legacy v1 compat).
+ * Encode a client UDP tunnel v2 request datagram into buf.
+ * Requires a non-empty key and non-zero target_port.
  * Returns the total encoded length on success, or -1 on failure.
  */
-static inline int xkcp_udp_encode_req_ex(char *buf, size_t buflen,
-					 uint32_t session_id,
-					 const char *target_host, uint16_t target_port,
-					 const char *key, int allow_legacy_udp,
-					 const char *payload, size_t payload_len)
+static inline int xkcp_udp_encode_req(char *buf, size_t buflen,
+				      uint32_t session_id,
+				      const char *target_host, uint16_t target_port,
+				      const char *key,
+				      const char *payload, size_t payload_len)
 {
-	if (!buf || !target_host || target_port == 0)
+	if (!buf || !target_host || target_port == 0 || !key || key[0] == '\0')
 		return -1;
 	if (!payload && payload_len > 0)
-		return -1;
-
-	int has_key = 0;
-	int ver = xkcp_udp_select_ver(key, allow_legacy_udp, &has_key);
-	if (ver < 0)
 		return -1;
 
 	struct xkcp_udp_addr_enc addr;
@@ -211,14 +164,15 @@ static inline int xkcp_udp_encode_req_ex(char *buf, size_t buflen,
 		return -1;
 
 	size_t hdr_len = sizeof(struct xkcp_udp_req_hdr) + addr.addr_len +
-			 sizeof(uint16_t) + xkcp_udp_req_auth_len((uint8_t)ver, has_key);
+			 sizeof(uint16_t) +
+			 XKCP_AUTH_TS_LEN + XKCP_AUTH_NONCE_LEN + XKCP_AUTH_TOKEN_LEN;
 	if (buflen < hdr_len || payload_len > buflen - hdr_len)
 		return -1;
 
 	struct xkcp_udp_req_hdr *hdr = (struct xkcp_udp_req_hdr *)buf;
 	hdr->magic[0] = XKCP_UDP_MAGIC_0;
 	hdr->magic[1] = XKCP_UDP_MAGIC_1;
-	hdr->ver = (uint8_t)ver;
+	hdr->ver = XKCP_UDP_VER_V2;
 	hdr->cmd = XKCP_UDP_CMD_REQ;
 	hdr->session_id = htonl(session_id);
 	hdr->atype = addr.atype;
@@ -230,9 +184,9 @@ static inline int xkcp_udp_encode_req_ex(char *buf, size_t buflen,
 	memcpy(buf + offset, &nport, sizeof(nport));
 	offset += sizeof(nport);
 
-	int auth_written = xkcp_udp_encode_req_auth(buf + offset, (uint8_t)ver, has_key,
-						    key, session_id, target_host,
-						    target_port, payload, payload_len);
+	int auth_written = xkcp_udp_encode_req_auth(buf + offset, key, session_id,
+						    target_host, target_port,
+						    payload, payload_len);
 	if (auth_written < 0)
 		return -1;
 	offset += (size_t)auth_written;
@@ -245,18 +199,7 @@ static inline int xkcp_udp_encode_req_ex(char *buf, size_t buflen,
 	return (int)offset;
 }
 
-static inline int xkcp_udp_encode_req(char *buf, size_t buflen,
-				      uint32_t session_id,
-				      const char *target_host, uint16_t target_port,
-				      const char *key,
-				      const char *payload, size_t payload_len)
-{
-	return xkcp_udp_encode_req_ex(buf, buflen, session_id, target_host,
-				      target_port, key, 0, payload, payload_len);
-}
-
 static inline int xkcp_udp_decode_req_hdr(const char *buf, size_t buflen,
-					  int allow_legacy_udp,
 					  const struct xkcp_udp_req_hdr **hdr_out)
 {
 	if (!buf || buflen < sizeof(struct xkcp_udp_req_hdr))
@@ -265,7 +208,7 @@ static inline int xkcp_udp_decode_req_hdr(const char *buf, size_t buflen,
 	const struct xkcp_udp_req_hdr *hdr = (const struct xkcp_udp_req_hdr *)buf;
 	if (hdr->magic[0] != XKCP_UDP_MAGIC_0 || hdr->magic[1] != XKCP_UDP_MAGIC_1 ||
 	    hdr->cmd != XKCP_UDP_CMD_REQ ||
-	    !xkcp_udp_ver_allowed(hdr->ver, allow_legacy_udp))
+	    hdr->ver != XKCP_UDP_VER_V2)
 		return -1;
 
 	*hdr_out = hdr;
@@ -357,35 +300,6 @@ static inline int xkcp_udp_verify_req_v2(const char *buf, size_t buflen,
 	return 0;
 }
 
-static inline int xkcp_udp_verify_req_v1(const char *buf, size_t buflen,
-					 size_t *offset_io, uint32_t session_id,
-					 const char *host, uint16_t port,
-					 const char *key, uint32_t now_sec)
-{
-	/* Legacy v1 (only reachable when allow_legacy_udp != 0):
-	 * v1 carries no per-packet nonce or payload hash, so datagrams sent
-	 * within the same 1-second timestamp on the same session_id share
-	 * an identical HMAC token and must not be inserted into replay_cache. */
-	if (!key || key[0] == '\0')
-		return 0;
-
-	size_t offset = *offset_io;
-	if (buflen < offset + XKCP_AUTH_TS_LEN + XKCP_AUTH_TOKEN_LEN)
-		return -1;
-
-	const uint8_t *ts_ptr = (const uint8_t *)(buf + offset);
-	offset += XKCP_AUTH_TS_LEN;
-	const uint8_t *token = (const uint8_t *)(buf + offset);
-	offset += XKCP_AUTH_TOKEN_LEN;
-
-	if (xkcp_auth_verify(key, session_id, host, port,
-			     ts_ptr, token, now_sec) != 0)
-		return -1;
-
-	*offset_io = offset;
-	return 0;
-}
-
 static inline void xkcp_udp_copy_host(char *dst, size_t dst_len, const char *src)
 {
 	if (!dst || dst_len == 0)
@@ -398,24 +312,20 @@ static inline void xkcp_udp_copy_host(char *dst, size_t dst_len, const char *src
 }
 
 /*
- * Decode and verify a client UDP tunnel request datagram from buf.
+ * Decode and verify a client UDP tunnel v2 request datagram from buf.
  * Returns 0 on success, or -1 on error/auth-failure/replay.
  */
 static inline int xkcp_udp_decode_req_ex(const char *buf, size_t buflen,
 					 uint32_t *session_id_out,
 					 char *target_host_out, size_t host_out_len,
 					 uint16_t *target_port_out,
-					 const char *key, int allow_legacy_udp,
+					 const char *key,
 					 struct xkcp_replay_cache *rc,
-					 uint8_t *ver_out,
 					 const char **payload_out, size_t *payload_len_out)
 {
 	const struct xkcp_udp_req_hdr *hdr = NULL;
-	if (xkcp_udp_decode_req_hdr(buf, buflen, allow_legacy_udp, &hdr) < 0)
+	if (xkcp_udp_decode_req_hdr(buf, buflen, &hdr) < 0)
 		return -1;
-
-	if (ver_out)
-		*ver_out = hdr->ver;
 
 	uint32_t session_id = ntohl(hdr->session_id);
 	if (session_id_out)
@@ -431,12 +341,8 @@ static inline int xkcp_udp_decode_req_ex(const char *buf, size_t buflen,
 		return -1;
 
 	uint32_t now_sec = (uint32_t)time(NULL);
-	int auth_ok = (hdr->ver == XKCP_UDP_VER_V2)
-		? xkcp_udp_verify_req_v2(buf, buflen, &offset, session_id,
-					 host, port, key, rc, now_sec)
-		: xkcp_udp_verify_req_v1(buf, buflen, &offset, session_id,
-					 host, port, key, now_sec);
-	if (auth_ok < 0)
+	if (xkcp_udp_verify_req_v2(buf, buflen, &offset, session_id,
+				   host, port, key, rc, now_sec) < 0)
 		return -1;
 
 	xkcp_udp_copy_host(target_host_out, host_out_len, host);
@@ -459,7 +365,7 @@ static inline int xkcp_udp_decode_req(const char *buf, size_t buflen,
 {
 	return xkcp_udp_decode_req_ex(buf, buflen, session_id_out,
 				      target_host_out, host_out_len,
-				      target_port_out, key, 0, NULL, NULL,
+				      target_port_out, key, NULL,
 				      payload_out, payload_len_out);
 }
 
@@ -479,42 +385,35 @@ static inline int xkcp_udp_encode_resp_v2_auth(char *dst, uint32_t session_id,
 }
 
 /*
- * Encode a server UDP response datagram into buf.
- * v2 carries ts + nonce + HMAC-SHA256 covering session_id, ts, nonce, SHA-256(payload).
+ * Encode a server UDP v2 response datagram into buf.
+ * Carries ts + nonce + HMAC-SHA256 covering session_id, ts, nonce, SHA-256(payload).
  */
-static inline int xkcp_udp_encode_resp_ex(char *buf, size_t buflen,
+static inline int xkcp_udp_encode_resp_v2(char *buf, size_t buflen,
 					  uint32_t session_id,
-					  const char *key, int allow_legacy_udp,
+					  const char *key,
 					  const char *payload, size_t payload_len)
 {
-	if (!buf || (!payload && payload_len > 0))
+	if (!buf || (!payload && payload_len > 0) || !key || key[0] == '\0')
 		return -1;
 
-	int ver = xkcp_udp_select_ver(key, allow_legacy_udp, NULL);
-	if (ver < 0)
-		return -1;
-
-	size_t hdr_len = sizeof(struct xkcp_udp_resp_hdr);
-	if (ver == XKCP_UDP_VER_V2)
-		hdr_len += XKCP_AUTH_TS_LEN + XKCP_AUTH_NONCE_LEN + XKCP_AUTH_TOKEN_LEN;
+	size_t hdr_len = sizeof(struct xkcp_udp_resp_hdr) +
+			 XKCP_AUTH_TS_LEN + XKCP_AUTH_NONCE_LEN + XKCP_AUTH_TOKEN_LEN;
 	if (buflen < hdr_len || payload_len > buflen - hdr_len)
 		return -1;
 
 	struct xkcp_udp_resp_hdr *hdr = (struct xkcp_udp_resp_hdr *)buf;
 	hdr->magic[0] = XKCP_UDP_MAGIC_0;
 	hdr->magic[1] = XKCP_UDP_MAGIC_1;
-	hdr->ver = (uint8_t)ver;
+	hdr->ver = XKCP_UDP_VER_V2;
 	hdr->cmd = XKCP_UDP_CMD_RESP;
 	hdr->session_id = htonl(session_id);
 
 	size_t offset = sizeof(struct xkcp_udp_resp_hdr);
-	if (ver == XKCP_UDP_VER_V2) {
-		int auth_written = xkcp_udp_encode_resp_v2_auth(buf + offset, session_id,
-								key, payload, payload_len);
-		if (auth_written < 0)
-			return -1;
-		offset += (size_t)auth_written;
-	}
+	int auth_written = xkcp_udp_encode_resp_v2_auth(buf + offset, session_id,
+							key, payload, payload_len);
+	if (auth_written < 0)
+		return -1;
+	offset += (size_t)auth_written;
 
 	if (payload_len > 0) {
 		memcpy(buf + offset, payload, payload_len);
@@ -524,25 +423,16 @@ static inline int xkcp_udp_encode_resp_ex(char *buf, size_t buflen,
 	return (int)offset;
 }
 
-static inline int xkcp_udp_encode_resp_v2(char *buf, size_t buflen,
-					  uint32_t session_id,
-					  const char *key,
-					  const char *payload, size_t payload_len)
-{
-	return xkcp_udp_encode_resp_ex(buf, buflen, session_id, key, 0,
-				       payload, payload_len);
-}
-
 static inline int xkcp_udp_encode_resp(char *buf, size_t buflen,
 				       uint32_t session_id,
+				       const char *key,
 				       const char *payload, size_t payload_len)
 {
-	return xkcp_udp_encode_resp_ex(buf, buflen, session_id, NULL, 1,
+	return xkcp_udp_encode_resp_v2(buf, buflen, session_id, key,
 				       payload, payload_len);
 }
 
 static inline int xkcp_udp_decode_resp_hdr(const char *buf, size_t buflen,
-					   int allow_legacy_udp,
 					   const struct xkcp_udp_resp_hdr **hdr_out)
 {
 	if (!buf || buflen < sizeof(struct xkcp_udp_resp_hdr))
@@ -551,7 +441,7 @@ static inline int xkcp_udp_decode_resp_hdr(const char *buf, size_t buflen,
 	const struct xkcp_udp_resp_hdr *hdr = (const struct xkcp_udp_resp_hdr *)buf;
 	if (hdr->magic[0] != XKCP_UDP_MAGIC_0 || hdr->magic[1] != XKCP_UDP_MAGIC_1 ||
 	    hdr->cmd != XKCP_UDP_CMD_RESP ||
-	    !xkcp_udp_ver_allowed(hdr->ver, allow_legacy_udp))
+	    hdr->ver != XKCP_UDP_VER_V2)
 		return -1;
 
 	*hdr_out = hdr;
@@ -594,16 +484,16 @@ static inline int xkcp_udp_verify_resp_v2(const char *buf, size_t buflen,
 }
 
 /*
- * Decode and verify a server UDP response datagram from buf.
+ * Decode and verify a server UDP v2 response datagram from buf.
  */
 static inline int xkcp_udp_decode_resp_ex(const char *buf, size_t buflen,
 					  uint32_t *session_id_out,
-					  const char *key, int allow_legacy_udp,
+					  const char *key,
 					  struct xkcp_replay_cache *rc,
 					  const char **payload_out, size_t *payload_len_out)
 {
 	const struct xkcp_udp_resp_hdr *hdr = NULL;
-	if (xkcp_udp_decode_resp_hdr(buf, buflen, allow_legacy_udp, &hdr) < 0)
+	if (xkcp_udp_decode_resp_hdr(buf, buflen, &hdr) < 0)
 		return -1;
 
 	uint32_t session_id = ntohl(hdr->session_id);
@@ -611,8 +501,7 @@ static inline int xkcp_udp_decode_resp_ex(const char *buf, size_t buflen,
 		*session_id_out = session_id;
 
 	size_t offset = sizeof(struct xkcp_udp_resp_hdr);
-	if (hdr->ver == XKCP_UDP_VER_V2 &&
-	    xkcp_udp_verify_resp_v2(buf, buflen, &offset, session_id, key, rc) < 0)
+	if (xkcp_udp_verify_resp_v2(buf, buflen, &offset, session_id, key, rc) < 0)
 		return -1;
 
 	if (payload_out)
@@ -625,9 +514,10 @@ static inline int xkcp_udp_decode_resp_ex(const char *buf, size_t buflen,
 
 static inline int xkcp_udp_decode_resp(const char *buf, size_t buflen,
 				       uint32_t *session_id_out,
+				       const char *key,
 				       const char **payload_out, size_t *payload_len_out)
 {
-	return xkcp_udp_decode_resp_ex(buf, buflen, session_id_out, NULL, 1, NULL,
+	return xkcp_udp_decode_resp_ex(buf, buflen, session_id_out, key, NULL,
 				       payload_out, payload_len_out);
 }
 

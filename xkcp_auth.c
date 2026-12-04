@@ -459,9 +459,9 @@ int xkcp_auth_verify(const char *key, uint32_t conv, const char *host,
 
 #define XKCP_REPLAY_BUCKET_SEC	64
 #define XKCP_REPLAY_BUCKETS	32	/* 32 * 64 = 2048s > 1201s window */
-#define XKCP_REPLAY_HASH_SLOTS	512
+#define XKCP_REPLAY_HASH_SLOTS	4096
 #define XKCP_REPLAY_HASH_MASK	(XKCP_REPLAY_HASH_SLOTS - 1)
-#define XKCP_REPLAY_BUCKET_CAP	256
+#define XKCP_REPLAY_BUCKET_CAP	2048
 
 struct xkcp_replay_slot {
 	uint32_t id;

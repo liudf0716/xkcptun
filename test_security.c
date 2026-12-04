@@ -284,19 +284,37 @@ static void test_replay_cache_eviction(struct xkcp_replay_cache *rc, uint32_t no
 	assert(xkcp_auth_verify_replay(rc, "secret-key", 99, host_out, port_out, ts_ptr, token, now) == 0);
 	assert(xkcp_auth_verify_replay(rc, "secret-key", 99, host_out, port_out, ts_ptr, token, now) < 0);
 
-	/* Overflow single bucket (>256 entries) cleanly */
-	for (uint32_t i = 0; i < 400; i++) {
+	/* Hold up to 2000 entries within a single 64s bucket without premature eviction */
+	for (uint32_t i = 0; i < 2000; i++) {
 		uint8_t tok[16];
 		memset(tok, (int)(i & 0xff), sizeof(tok));
 		tok[0] = (uint8_t)(i >> 8);
 		assert(xkcp_replay_cache_check(rc, XKCP_REPLAY_TCP_CONNECT, i + 1000, now, tok, now) == 0);
 	}
-	/* Recent entry still blocked against replay */
+	/* Both earliest and latest entries in the bucket are still blocked */
+	{
+		uint8_t tok0[16];
+		memset(tok0, 0, sizeof(tok0));
+		assert(xkcp_replay_cache_check(rc, XKCP_REPLAY_TCP_CONNECT, 1000, now, tok0, now) < 0);
+
+		uint8_t tok_last[16];
+		memset(tok_last, (int)(1999 & 0xff), sizeof(tok_last));
+		tok_last[0] = (uint8_t)(1999 >> 8);
+		assert(xkcp_replay_cache_check(rc, XKCP_REPLAY_TCP_CONNECT, 1999 + 1000, now, tok_last, now) < 0);
+	}
+
+	/* Overflow bucket (>2048 entries) cleanly */
+	for (uint32_t i = 2000; i < 2300; i++) {
+		uint8_t tok[16];
+		memset(tok, (int)(i & 0xff), sizeof(tok));
+		tok[0] = (uint8_t)(i >> 8);
+		assert(xkcp_replay_cache_check(rc, XKCP_REPLAY_TCP_CONNECT, i + 1000, now, tok, now) == 0);
+	}
 	{
 		uint8_t tok[16];
-		memset(tok, (int)(399 & 0xff), sizeof(tok));
-		tok[0] = (uint8_t)(399 >> 8);
-		assert(xkcp_replay_cache_check(rc, XKCP_REPLAY_TCP_CONNECT, 399 + 1000, now, tok, now) < 0);
+		memset(tok, (int)(2299 & 0xff), sizeof(tok));
+		tok[0] = (uint8_t)(2299 >> 8);
+		assert(xkcp_replay_cache_check(rc, XKCP_REPLAY_TCP_CONNECT, 2299 + 1000, now, tok, now) < 0);
 	}
 }
 
@@ -311,34 +329,41 @@ static void test_udp_v2_auth_and_replay(struct xkcp_replay_cache *rc)
 	uint16_t port_out = 0;
 	const char *dpld = NULL;
 	size_t dlen = 0;
-	uint8_t rver = 0;
 
-	/* Empty key and port == 0 rejected by default */
+	/* Empty key and port == 0 rejected */
 	assert(xkcp_udp_encode_req(ubuf, sizeof(ubuf), 55, "8.8.8.8", 53, "", pld, strlen(pld)) < 0);
 	assert(xkcp_udp_encode_req(ubuf, sizeof(ubuf), 55, "8.8.8.8", 0, ukey, pld, strlen(pld)) < 0);
+	assert(xkcp_udp_encode_resp_v2(ubuf, sizeof(ubuf), 55, "", pld, strlen(pld)) < 0);
 
 	/* v2 request encode & decode */
 	int elen = xkcp_udp_encode_req(ubuf, sizeof(ubuf), 55, "2001:db8::1", 53, ukey, pld, strlen(pld));
 	assert(elen > 0);
 	assert((uint8_t)ubuf[2] == XKCP_UDP_VER_V2);
+	assert(xkcp_udp_is_req_pkt(ubuf, elen));
+
+	/* Legacy v1 packet version (0x01) must always be rejected */
+	ubuf[2] = 0x01;
+	assert(!xkcp_udp_is_req_pkt(ubuf, elen));
+	assert(xkcp_udp_decode_req_ex(ubuf, (size_t)elen, &sid, host_out, sizeof(host_out),
+				      &port_out, ukey, rc, &dpld, &dlen) < 0);
+	ubuf[2] = XKCP_UDP_VER_V2;
 
 	/* Payload tamper must fail */
 	ubuf[elen - 1] ^= 0x01;
 	assert(xkcp_udp_decode_req_ex(ubuf, (size_t)elen, &sid, host_out, sizeof(host_out),
-				      &port_out, ukey, 0, rc, &rver, &dpld, &dlen) < 0);
+				      &port_out, ukey, rc, &dpld, &dlen) < 0);
 	ubuf[elen - 1] ^= 0x01;
 
 	/* First decode succeeds, replay fails */
 	assert(xkcp_udp_decode_req_ex(ubuf, (size_t)elen, &sid, host_out, sizeof(host_out),
-				      &port_out, ukey, 0, rc, &rver, &dpld, &dlen) == 0);
-	assert(rver == XKCP_UDP_VER_V2);
+				      &port_out, ukey, rc, &dpld, &dlen) == 0);
 	assert(sid == 55);
 	assert(port_out == 53);
 	assert(strcmp(host_out, "2001:db8::1") == 0);
 	assert(dlen == strlen(pld));
 	assert(memcmp(dpld, pld, dlen) == 0);
 	assert(xkcp_udp_decode_req_ex(ubuf, (size_t)elen, &sid, host_out, sizeof(host_out),
-				      &port_out, ukey, 0, rc, &rver, &dpld, &dlen) < 0);
+				      &port_out, ukey, rc, &dpld, &dlen) < 0);
 
 	/* Two identical payloads in same second must both succeed (distinct nonces) */
 	int elen2 = xkcp_udp_encode_req(ubuf2, sizeof(ubuf2), 55, "8.8.8.8", 53, ukey, pld, strlen(pld));
@@ -346,87 +371,28 @@ static void test_udp_v2_auth_and_replay(struct xkcp_replay_cache *rc)
 	assert(elen2 > 0);
 	assert(elen3 > 0);
 	assert(xkcp_udp_decode_req_ex(ubuf2, (size_t)elen2, &sid, host_out, sizeof(host_out),
-				      &port_out, ukey, 0, rc, NULL, &dpld, &dlen) == 0);
+				      &port_out, ukey, rc, &dpld, &dlen) == 0);
 	assert(xkcp_udp_decode_req_ex(ubuf, (size_t)elen3, &sid, host_out, sizeof(host_out),
-				      &port_out, ukey, 0, rc, NULL, &dpld, &dlen) == 0);
+				      &port_out, ukey, rc, &dpld, &dlen) == 0);
 
-	/* v2 response encode, tamper, wrong key, replay */
+	/* v2 response encode, v1 rejection, tamper, wrong key, replay */
 	elen = xkcp_udp_encode_resp_v2(ubuf, sizeof(ubuf), 55, ukey, pld, strlen(pld));
 	assert(elen > 0);
 	assert((uint8_t)ubuf[2] == XKCP_UDP_VER_V2);
+	assert(xkcp_udp_is_resp_pkt(ubuf, elen));
+	ubuf[2] = 0x01;
+	assert(!xkcp_udp_is_resp_pkt(ubuf, elen));
+	assert(xkcp_udp_decode_resp_ex(ubuf, (size_t)elen, &sid, ukey, rc, &dpld, &dlen) < 0);
+	ubuf[2] = XKCP_UDP_VER_V2;
 	ubuf[elen - 1] ^= 0x02;
-	assert(xkcp_udp_decode_resp_ex(ubuf, (size_t)elen, &sid, ukey, 0, rc, &dpld, &dlen) < 0);
+	assert(xkcp_udp_decode_resp_ex(ubuf, (size_t)elen, &sid, ukey, rc, &dpld, &dlen) < 0);
 	ubuf[elen - 1] ^= 0x02;
-	assert(xkcp_udp_decode_resp_ex(ubuf, (size_t)elen, &sid, "bad-key", 0, rc, &dpld, &dlen) < 0);
-	assert(xkcp_udp_decode_resp_ex(ubuf, (size_t)elen, &sid, ukey, 0, rc, &dpld, &dlen) == 0);
+	assert(xkcp_udp_decode_resp_ex(ubuf, (size_t)elen, &sid, "bad-key", rc, &dpld, &dlen) < 0);
+	assert(xkcp_udp_decode_resp_ex(ubuf, (size_t)elen, &sid, ukey, rc, &dpld, &dlen) == 0);
 	assert(sid == 55);
 	assert(dlen == strlen(pld));
 	assert(memcmp(dpld, pld, dlen) == 0);
-	assert(xkcp_udp_decode_resp_ex(ubuf, (size_t)elen, &sid, ukey, 0, rc, &dpld, &dlen) < 0);
-}
-
-static void test_udp_legacy_v1_compat(struct xkcp_replay_cache *rc)
-{
-	char ubuf[512];
-	char ubuf2[512];
-	char host_out[128];
-	const char *ukey = "udp-secret-key";
-	const char *pld = "HELLO_UDP_V2";
-	uint32_t sid = 0;
-	uint16_t port_out = 0;
-	const char *dpld = NULL;
-	size_t dlen = 0;
-	uint8_t rver = 0;
-
-	/* Legacy v1 rejected when allow_legacy_udp==0, accepted when allow_legacy_udp==1 */
-	int elen = xkcp_udp_encode_req_ex(ubuf, sizeof(ubuf), 77, "8.8.8.8", 53, "", 1, pld, strlen(pld));
-	assert(elen > 0);
-	assert((uint8_t)ubuf[2] == XKCP_UDP_VER);
-	assert(xkcp_udp_decode_req_ex(ubuf, (size_t)elen, &sid, host_out, sizeof(host_out),
-				      &port_out, "", 0, rc, NULL, &dpld, &dlen) < 0);
-	assert(xkcp_udp_decode_req_ex(ubuf, (size_t)elen, &sid, host_out, sizeof(host_out),
-				      &port_out, "", 1, rc, &rver, &dpld, &dlen) == 0);
-	assert(rver == XKCP_UDP_VER);
-
-	/* Keyed legacy v1 bidirectional compatibility (new client <-> v1 server & v1 client <-> new server) */
-	elen = xkcp_udp_encode_req_ex(ubuf, sizeof(ubuf), 88, "8.8.4.4", 53, ukey, 1, pld, strlen(pld));
-	assert(elen > 0);
-	assert((uint8_t)ubuf[2] == XKCP_UDP_VER);
-	assert(xkcp_udp_decode_req_ex(ubuf, (size_t)elen, &sid, host_out, sizeof(host_out),
-				      &port_out, ukey, 0, rc, NULL, &dpld, &dlen) < 0);
-	assert(xkcp_udp_decode_req_ex(ubuf, (size_t)elen, &sid, host_out, sizeof(host_out),
-				      &port_out, "wrong-key", 1, rc, NULL, &dpld, &dlen) < 0);
-	assert(xkcp_udp_decode_req_ex(ubuf, (size_t)elen, &sid, host_out, sizeof(host_out),
-				      &port_out, ukey, 1, rc, &rver, &dpld, &dlen) == 0);
-	assert(rver == XKCP_UDP_VER);
-	assert(sid == 88);
-	assert(port_out == 53);
-	assert(strcmp(host_out, "8.8.4.4") == 0);
-	assert(dlen == strlen(pld));
-	assert(memcmp(dpld, pld, dlen) == 0);
-
-	/* Second legacy v1 datagram in the same second on the same session_id MUST succeed (not false-positive replay) */
-	{
-		const char *pld_b = "SECOND_LEGACY_DATAGRAM";
-		int elen_b = xkcp_udp_encode_req_ex(ubuf2, sizeof(ubuf2), 88, "8.8.4.4", 53,
-						    ukey, 1, pld_b, strlen(pld_b));
-		assert(elen_b > 0);
-		assert((uint8_t)ubuf2[2] == XKCP_UDP_VER);
-		assert(xkcp_udp_decode_req_ex(ubuf2, (size_t)elen_b, &sid, host_out, sizeof(host_out),
-					      &port_out, ukey, 1, rc, &rver, &dpld, &dlen) == 0);
-		assert(sid == 88);
-		assert(dlen == strlen(pld_b));
-		assert(memcmp(dpld, pld_b, dlen) == 0);
-	}
-
-	elen = xkcp_udp_encode_resp_ex(ubuf, sizeof(ubuf), 88, ukey, 1, pld, strlen(pld));
-	assert(elen == (int)(sizeof(struct xkcp_udp_resp_hdr) + strlen(pld)));
-	assert((uint8_t)ubuf[2] == XKCP_UDP_VER);
-	assert(xkcp_udp_decode_resp_ex(ubuf, (size_t)elen, &sid, ukey, 0, rc, &dpld, &dlen) < 0);
-	assert(xkcp_udp_decode_resp_ex(ubuf, (size_t)elen, &sid, ukey, 1, rc, &dpld, &dlen) == 0);
-	assert(sid == 88);
-	assert(dlen == strlen(pld));
-	assert(memcmp(dpld, pld, dlen) == 0);
+	assert(xkcp_udp_decode_resp_ex(ubuf, (size_t)elen, &sid, ukey, rc, &dpld, &dlen) < 0);
 }
 
 static void test_auth_replay_and_proto(void)
@@ -439,7 +405,6 @@ static void test_auth_replay_and_proto(void)
 	assert(rc != NULL);
 	test_replay_cache_eviction(rc, now);
 	test_udp_v2_auth_and_replay(rc);
-	test_udp_legacy_v1_compat(rc);
 	xkcp_replay_cache_free(rc);
 
 	printf("test_auth_replay_and_proto PASSED!\n");
@@ -485,7 +450,6 @@ static void test_config_and_get_iface_ip(void)
 		"[[tunnel]]\n"
 		"name = \"legacy_tun\"\n"
 		"local_port = 12346\n"
-		"allow_legacy_udp = true\n"
 		"allow_legacy_unauth = true\n"
 	);
 	fclose(fp);
@@ -494,7 +458,6 @@ static void test_config_and_get_iface_ip(void)
 	assert(xkcp_parse_param(toml_path) == 0);
 	struct xkcp_config *cfg = xkcp_get_config();
 	assert(cfg->param.proxy_type == NULL);
-	assert(cfg->param.allow_legacy_udp == 0);
 	assert(cfg->param.allow_legacy_unauth == 0);
 	assert(cfg->num_tunnels == 5);
 
@@ -502,7 +465,7 @@ static void test_config_and_get_iface_ip(void)
 	assert(strcmp(cfg->tunnels[1].proxy_type, "forward") == 0 && cfg->tunnels[1].dynamic_target == 1);
 	assert(strcmp(cfg->tunnels[2].proxy_type, "redir") == 0 && cfg->tunnels[2].dynamic_target == 1);
 	assert(strcmp(cfg->tunnels[3].proxy_type, "redir") == 0 && cfg->tunnels[3].dynamic_target == 1);
-	assert(cfg->tunnels[4].allow_legacy_udp == 1 && cfg->tunnels[4].allow_legacy_unauth == 1);
+	assert(cfg->tunnels[4].allow_legacy_unauth == 1);
 
 	xkcp_free_config();
 	remove(toml_path);

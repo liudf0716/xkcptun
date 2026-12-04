@@ -138,10 +138,10 @@ static void test_direct_udp(void)
 
 	/* 4. Response encode and decode */
 	const char *resp_payload = "DNS_RESPONSE_ANSWER";
-	enc_len = xkcp_udp_encode_resp(buf, sizeof(buf), 1001, resp_payload, strlen(resp_payload));
+	enc_len = xkcp_udp_encode_resp(buf, sizeof(buf), 1001, key, resp_payload, strlen(resp_payload));
 	assert(enc_len > 0);
 
-	rc = xkcp_udp_decode_resp(buf, enc_len, &session_id_out, &dec_payload, &dec_payload_len);
+	rc = xkcp_udp_decode_resp(buf, enc_len, &session_id_out, key, &dec_payload, &dec_payload_len);
 	assert(rc == 0);
 	assert(session_id_out == 1001);
 	assert(dec_payload_len == strlen(resp_payload));

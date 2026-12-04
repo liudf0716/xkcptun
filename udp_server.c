@@ -221,12 +221,9 @@ static void udp_server_target_cb(evutil_socket_t fd, short what, void *arg)
 		if (!sockaddr_matches(&peer_sa, &session->target_sa))
 			continue;
 
-		int legacy_resp = (session->proto_ver == XKCP_UDP_VER &&
-				   session->tunnel->param.allow_legacy_udp);
-		int enc_len = xkcp_udp_encode_resp_ex(enc_buf, sizeof(enc_buf),
+		int enc_len = xkcp_udp_encode_resp_v2(enc_buf, sizeof(enc_buf),
 						      session->session_id,
 						      session->tunnel->param.key,
-						      legacy_resp,
 						      buf, (size_t)nrecv);
 		if (enc_len > 0) {
 			xkcp_send_tunnel_packet(session->xkcpfd, &session->client_sa,
@@ -355,13 +352,12 @@ void udp_server_handle_packet(struct xkcp_tunnel *tunnel, const int xkcpfd,
 	uint32_t session_id = 0;
 	char target_host[XKCP_AUTH_ADDR_MAX] = {0};
 	uint16_t target_port = 0;
-	uint8_t req_ver = 0;
 	const char *payload = NULL;
 	size_t payload_len = 0;
 
 	if (xkcp_udp_decode_req_ex(buf, nrecv, &session_id, target_host, sizeof(target_host),
-				   &target_port, tunnel->param.key, tunnel->param.allow_legacy_udp,
-				   tunnel->replay_cache, &req_ver, &payload, &payload_len) != 0) {
+				   &target_port, tunnel->param.key,
+				   tunnel->replay_cache, &payload, &payload_len) != 0) {
 		debug(LOG_WARNING, "[%s] Direct UDP packet decode/auth/replay failed from %s:%d",
 		      tunnel->name, inet_ntoa(from->sin_addr), ntohs(from->sin_port));
 		return;
@@ -442,7 +438,6 @@ void udp_server_handle_packet(struct xkcp_tunnel *tunnel, const int xkcpfd,
 		session->target_family = target_family;
 		snprintf(session->target_host, sizeof(session->target_host), "%s", target_host);
 		session->target_port = target_port;
-		session->proto_ver = req_ver;
 		session->target_fd = target_fd;
 		session->tunnel = tunnel;
 		session->xkcpfd = xkcpfd;

@@ -88,7 +88,6 @@ void xkcp_param_init(struct xkcp_param *param)
 	param->sock_buf = 16777216;
 	param->keepalive = 10;
 	param->conn_timeout = 60;
-	param->allow_legacy_udp = 0;
 	param->allow_legacy_unauth = 0;
 }
 
@@ -312,7 +311,6 @@ static void parse_tunnel_table(toml_table_t *tab, struct xkcp_param *param,
 	parse_int_opt(tab, "sock_buf", "sockbuf", &param->sock_buf);
 	parse_int_opt(tab, "keepalive", NULL, &param->keepalive);
 	parse_int_opt(tab, "conn_timeout", "conntimeout", &param->conn_timeout);
-	parse_int_opt(tab, "allow_legacy_udp", "allowlegacyudp", &param->allow_legacy_udp);
 	parse_int_opt(tab, "allow_legacy_unauth", "allowlegacyunauth", &param->allow_legacy_unauth);
 
 	xkcp_apply_mode_param(param);
@@ -389,6 +387,16 @@ int xkcp_parse_param(const char *filename)
 
 	toml_free(root);
 	return 0;
+}
+
+void xkcp_warn_default_key(const char *tunnel_name, const char *key)
+{
+	if (key && strcmp(key, "it's a secret") == 0) {
+		debug(LOG_WARNING,
+		      "[%s] Using default shared key \"it's a secret\" — "
+		      "change 'key' in production so MACs cannot be forged across deployments",
+		      tunnel_name ? tunnel_name : "default");
+	}
 }
 
 void xkcp_free_config(void)

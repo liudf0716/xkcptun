@@ -65,7 +65,6 @@ struct xkcp_param {
 	int 	sock_buf;		    // sockbuf
 	int 	keepalive;		    // keepalive ping interval (seconds)
 	int 	conn_timeout;	    // conn_timeout (seconds, 0=disabled)
-	int		allow_legacy_udp;	// 1 = allow legacy v1/unauth UDP packets (default: 0)
 	int		allow_legacy_unauth;// 1 = allow legacy unauthenticated fallback/v1 TCP (default: 0)
 };
 
@@ -102,6 +101,8 @@ int xkcp_parse_param(const char *filename);
 void xkcp_apply_mode_param(struct xkcp_param *param);
 
 void xkcp_apply_mode(void);
+
+void xkcp_warn_default_key(const char *tunnel_name, const char *key);
 
 void xkcp_free_config(void);
 
