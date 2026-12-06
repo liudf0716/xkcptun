@@ -1,22 +1,35 @@
-name: Build
+name: Build and Test
 
-on: [push]
+on:
+  push:
+  pull_request:
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v3
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
 
-    - name: Install dependencies
-      run: sudo apt-get update && sudo apt-get install -y libevent-dev
+      - name: Check DCO Signed-off-by trailer
+        run: |
+          git log -1 --format=%B | grep -Eq '^Signed-off-by: .+ <.+@.+>'
 
-    - name: Create build directory
-      run: mkdir build
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libevent-dev shellcheck
 
-    - name: Run CMake
-      run: cd build && cmake ..
+      - name: Build and CTest (Release -Werror)
+        run: |
+          cmake -B build -S . -DAUTO_INSTALL_DEPS=OFF
+          cmake --build build -j"$(nproc)"
+          ctest --test-dir build --output-on-failure
 
-    - name: Run Make
-      run: cd build && make
+      - name: Build and CTest (ASan + UBSan)
+        run: |
+          cmake -B build-san -S . -DAUTO_INSTALL_DEPS=OFF -DXKCP_SANITIZE=ON
+          cmake --build build-san -j"$(nproc)"
+          ctest --test-dir build-san --output-on-failure

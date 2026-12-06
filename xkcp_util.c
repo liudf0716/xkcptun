@@ -742,7 +742,7 @@ void xkcp_tcp_read_cb(struct bufferevent *bev, struct xkcp_task *task)
 	char buf[2048];
 	int len, nret;
 	struct evbuffer *input = bufferevent_get_input(bev);
-	int snd_que_high = (kcp->snd_wnd > 256) ? (int)kcp->snd_wnd : 256;
+	IUINT32 snd_que_high = (kcp->snd_wnd > 256) ? kcp->snd_wnd : 256U;
 
 	if (kcp->nsnd_que > snd_que_high) {
 		bufferevent_disable(bev, EV_READ);
@@ -819,7 +819,7 @@ void xkcp_update_task_list(iqueue_head *task_list, const struct xkcp_param *para
 			xkcp_fec_tick((struct xkcp_proxy_param *)task->kcp->user);
 
 		if (alive && task->bev && task->kcp) {
-			int snd_que_low = task->kcp->snd_wnd > 256 ? (int)(task->kcp->snd_wnd / 4) : XKCP_SND_QUE_LOW;
+			IUINT32 snd_que_low = task->kcp->snd_wnd > 256 ? (task->kcp->snd_wnd / 4U) : (IUINT32)XKCP_SND_QUE_LOW;
 			if (task->kcp->nsnd_que < snd_que_low &&
 			    !(bufferevent_get_enabled(task->bev) & EV_READ)) {
 				bufferevent_enable(task->bev, EV_READ);
@@ -1230,6 +1230,7 @@ static struct event *g_sigint_ev = NULL;
 
 static void sigterm_cb(evutil_socket_t sig, short events, void *user_data)
 {
+	(void)events;
 	struct event_base *base = user_data;
 	debug(LOG_INFO, "Caught signal %d, shutting down", sig);
 	event_base_loopbreak(base);
@@ -1238,6 +1239,8 @@ static void sigterm_cb(evutil_socket_t sig, short events, void *user_data)
 void xkcp_setup_signals(struct event_base *base)
 {
 	signal(SIGPIPE, SIG_IGN);
+	signal(SIGUSR1, SIG_IGN);
+	signal(SIGUSR2, SIG_IGN);
 	g_sigterm_ev = evsignal_new(base, SIGTERM, sigterm_cb, base);
 	g_sigint_ev = evsignal_new(base, SIGINT, sigterm_cb, base);
 	if (g_sigterm_ev)

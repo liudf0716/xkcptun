@@ -26,7 +26,14 @@ struct xkcp_bpf_udp_nat_val {
 	uint64_t timestamp;
 };
 
-typedef char xkcp_assert_udp_val_sz[(sizeof(struct xkcp_bpf_udp_nat_val) == 24) ? 1 : -1] __attribute__((unused));
+_Static_assert(sizeof(struct xkcp_bpf_udp_nat_val) == 24, "xkcp_bpf_udp_nat_val size");
+_Static_assert(__builtin_offsetof(struct xkcp_bpf_udp_nat_val, client_ip) == 0, "udp val client_ip");
+_Static_assert(__builtin_offsetof(struct xkcp_bpf_udp_nat_val, orig_dst_ip) == 4, "udp val orig_dst_ip");
+_Static_assert(__builtin_offsetof(struct xkcp_bpf_udp_nat_val, client_port) == 8, "udp val client_port");
+_Static_assert(__builtin_offsetof(struct xkcp_bpf_udp_nat_val, orig_dst_port) == 10, "udp val orig_dst_port");
+_Static_assert(__builtin_offsetof(struct xkcp_bpf_udp_nat_val, mapped_sport) == 12, "udp val mapped_sport");
+_Static_assert(__builtin_offsetof(struct xkcp_bpf_udp_nat_val, pad) == 14, "udp val pad");
+_Static_assert(__builtin_offsetof(struct xkcp_bpf_udp_nat_val, timestamp) == 16, "udp val timestamp");
 
 static int xkcp_lookup_xdns_udp_session(struct in_addr client_ip, uint16_t mapped_sport, struct sockaddr_in *orig_dst)
 {
@@ -265,11 +272,7 @@ int init_udp_proxy(struct xkcp_tunnel *tunnel)
 	evutil_make_socket_nonblocking(fd);
 	evutil_make_listen_socket_reuseable(fd);
 
-	if (tunnel->param.sock_buf > 0) {
-		int opt = tunnel->param.sock_buf;
-		setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &opt, sizeof(opt));
-		setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &opt, sizeof(opt));
-	}
+	xkcp_apply_sockbuf_param(fd, &tunnel->param);
 
 	struct sockaddr_in sin;
 	memset(&sin, 0, sizeof(sin));

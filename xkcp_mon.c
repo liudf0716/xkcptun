@@ -333,7 +333,7 @@ static void get_server_list(struct bufferevent *bev, void *ctx, const char *arg)
 		xkcp_calc_tunnel_rates(t);
 		int total_clients = 0;
 		if (t->server_xkcp_hash) {
-			for (int i = 0; i < t->server_xkcp_hash->buckets; i++) {
+			for (size_t i = 0; i < t->server_xkcp_hash->buckets; i++) {
 				jwHashEntry *entry = t->server_xkcp_hash->bucket[i];
 				while (entry) {
 					total_clients++;
@@ -372,7 +372,7 @@ static void get_server_status(struct bufferevent *bev, void *ctx, const char *ar
 				    t->name, t->param.local_port, t->param.remote_addr, t->param.remote_port,
 				    t->total_conns, in_str, out_str);
 		if (t->server_xkcp_hash) {
-			for (int i = 0; i < t->server_xkcp_hash->buckets; i++) {
+			for (size_t i = 0; i < t->server_xkcp_hash->buckets; i++) {
 				jwHashEntry *entry = t->server_xkcp_hash->bucket[i];
 				while (entry) {
 					evbuffer_add_printf(output, "  peer [%s]:\n", entry->key.strValue);
@@ -404,7 +404,7 @@ static void get_server_json(struct bufferevent *bev, void *ctx, const char *arg)
 		total_rx_rate += t->rx_rate_bps;
 		total_tx_rate += t->tx_rate_bps;
 		if (t->server_xkcp_hash) {
-			for (int i = 0; i < t->server_xkcp_hash->buckets; i++) {
+			for (size_t i = 0; i < t->server_xkcp_hash->buckets; i++) {
 				jwHashEntry *entry = t->server_xkcp_hash->bucket[i];
 				while (entry) {
 					active_conns_all += get_task_list_size((iqueue_head *)entry->value.ptrValue);
@@ -435,7 +435,7 @@ static void get_server_json(struct bufferevent *bev, void *ctx, const char *arg)
 
 		int active_conns = 0;
 		if (t->server_xkcp_hash) {
-			for (int i = 0; i < t->server_xkcp_hash->buckets; i++) {
+			for (size_t i = 0; i < t->server_xkcp_hash->buckets; i++) {
 				jwHashEntry *entry = t->server_xkcp_hash->bucket[i];
 				while (entry) {
 					active_conns += get_task_list_size((iqueue_head *)entry->value.ptrValue);
@@ -463,7 +463,7 @@ static void get_server_json(struct bufferevent *bev, void *ctx, const char *arg)
 		uint64_t now_ts = (uint64_t)time(NULL);
 		int s_idx = 0;
 		if (t->server_xkcp_hash) {
-			for (int i = 0; i < t->server_xkcp_hash->buckets; i++) {
+			for (size_t i = 0; i < t->server_xkcp_hash->buckets; i++) {
 				jwHashEntry *entry = t->server_xkcp_hash->bucket[i];
 				while (entry) {
 					iqueue_head *task_list = (iqueue_head *)entry->value.ptrValue;

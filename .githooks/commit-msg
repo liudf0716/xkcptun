@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+
+msg_file="$1"
+if ! grep -Eq '^Signed-off-by: .+ <.+@.+>' "$msg_file"; then
+	echo "ERROR: Commit message is missing a valid 'Signed-off-by: Name <email>' trailer (use git commit -s)." >&2
+	exit 1
+fi

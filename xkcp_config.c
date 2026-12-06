@@ -207,6 +207,132 @@ static int table_has_int_or_bool(toml_table_t *tab, const char *key1, const char
 	return 0;
 }
 
+static int is_valid_tunnel_key(const char *k)
+{
+	static const char *const tunnel_keys[] = {
+		"name",
+		"local_addr", "localaddr",
+		"local_address", "localaddress",
+		"local_interface", "localinterface",
+		"local_port", "localport",
+		"remote_addr", "remoteaddr",
+		"remote_port", "remoteport",
+		"target_host", "targethost",
+		"target_addr", "targetaddr",
+		"target_port", "targetport",
+		"dynamic_target", "dynamictarget",
+		"proto", "protocol",
+		"proxy_type", "proxytype",
+		"socks5_proxy", "socks5proxy",
+		"egress_proxy", "egressproxy",
+		"egress_fallback_direct", "egressfallbackdirect",
+		"key",
+		"crypt",
+		"mode",
+		"conn",
+		"auto_expire", "autoexpire",
+		"scavenge_ttl", "scavengettl",
+		"mtu",
+		"sndwnd",
+		"rcvwnd",
+		"data_shard", "datashard",
+		"parity_shard", "parityshard",
+		"dscp",
+		"nocomp",
+		"ack_nodelay", "acknodelay",
+		"nodelay",
+		"interval",
+		"resend",
+		"nc",
+		"loss_ctrl", "lossctrl",
+		"pacing",
+		"fastlimit",
+		"dead_link", "deadlink",
+		"fec",
+		"sock_buf", "sockbuf",
+		"keepalive",
+		"conn_timeout", "conntimeout",
+		"allow_legacy_unauth", "allowlegacyunauth",
+	};
+	for (size_t i = 0; i < sizeof(tunnel_keys) / sizeof(tunnel_keys[0]); i++) {
+		if (strcmp(k, tunnel_keys[i]) == 0)
+			return 1;
+	}
+	return 0;
+}
+
+static int is_valid_global_key(const char *k)
+{
+	if (is_valid_tunnel_key(k))
+		return 1;
+	return strcmp(k, "syslog") == 0 ||
+	       strcmp(k, "mon_port") == 0 ||
+	       strcmp(k, "monport") == 0 ||
+	       strcmp(k, "debug") == 0 ||
+	       strcmp(k, "daemon") == 0;
+}
+
+static int is_valid_root_key(const char *k)
+{
+	if (is_valid_global_key(k))
+		return 1;
+	return strcmp(k, "global") == 0 ||
+	       strcmp(k, "tunnel") == 0 ||
+	       strcmp(k, "tunnels") == 0 ||
+	       strcmp(k, "client") == 0 ||
+	       strcmp(k, "server") == 0;
+}
+
+static int validate_toml_keys(const toml_table_t *tab, const char *section,
+			      int (*allow_fn)(const char *))
+{
+	if (!tab)
+		return 0;
+	for (int idx = 0; ; idx++) {
+		const char *k = toml_key_in(tab, idx);
+		if (!k)
+			break;
+		if (!allow_fn(k)) {
+			debug(LOG_ERR, "Unknown configuration key [%s] in [%s]", k, section);
+			return -1;
+		}
+	}
+	return 0;
+}
+
+static int is_known_mode_name(const char *m)
+{
+	if (!m)
+		return 0;
+	return !strcasecmp(m, "fast3") ||
+	       !strcasecmp(m, "fast2") ||
+	       !strcasecmp(m, "fast") ||
+	       !strcasecmp(m, "normal") ||
+	       !strcasecmp(m, "manual");
+}
+
+static int validate_parsed_param(const struct xkcp_param *param, const char *section)
+{
+	if (!param)
+		return -1;
+	if (!is_known_mode_name(param->mode)) {
+		debug(LOG_ERR, "[%s] invalid mode [%s] (expected fast3/fast2/fast/normal/manual)",
+		      section, param->mode ? param->mode : "(null)");
+		return -1;
+	}
+	if (param->fec != 0) {
+		if (param->data_shard < 1 || param->data_shard > 64 ||
+		    param->parity_shard < 0 || param->parity_shard > 64 ||
+		    param->data_shard + param->parity_shard > 64) {
+			debug(LOG_ERR,
+			      "[%s] invalid FEC shards (data_shard=%d, parity_shard=%d; require data_shard >= 1, parity_shard >= 0, data_shard + parity_shard <= 64)",
+			      section, param->data_shard, param->parity_shard);
+			return -1;
+		}
+	}
+	return 0;
+}
+
 static void parse_tunnel_table(toml_table_t *tab, struct xkcp_param *param,
 			       int infer_defaults, int has_global_dt)
 {
@@ -286,7 +412,26 @@ static void parse_tunnel_table(toml_table_t *tab, struct xkcp_param *param,
 
 	parse_string_opt(tab, "key", NULL, &param->key);
 	parse_string_opt(tab, "crypt", NULL, &param->crypt);
-	parse_string_opt(tab, "mode", NULL, &param->mode);
+	{
+		toml_datum_t md = toml_string_in(tab, "mode");
+		int has_mode = md.ok ? 1 : 0;
+		int has_custom_timing =
+			table_has_int_or_bool(tab, "nodelay", NULL) ||
+			table_has_int_or_bool(tab, "interval", NULL) ||
+			table_has_int_or_bool(tab, "resend", NULL) ||
+			table_has_int_or_bool(tab, "nc", NULL);
+		if (md.ok) {
+			if (param->mode)
+				free(param->mode);
+			param->mode = md.u.s;
+			xkcp_apply_mode_param(param);
+		} else if (has_custom_timing) {
+			if (param->mode)
+				free(param->mode);
+			param->mode = strdup("manual");
+		}
+		(void)has_mode;
+	}
 
 	parse_int_opt(tab, "conn", NULL, &param->conn);
 	parse_int_opt(tab, "auto_expire", "autoexpire", &param->auto_expire);
@@ -312,8 +457,6 @@ static void parse_tunnel_table(toml_table_t *tab, struct xkcp_param *param,
 	parse_int_opt(tab, "keepalive", NULL, &param->keepalive);
 	parse_int_opt(tab, "conn_timeout", "conntimeout", &param->conn_timeout);
 	parse_int_opt(tab, "allow_legacy_unauth", "allowlegacyunauth", &param->allow_legacy_unauth);
-
-	xkcp_apply_mode_param(param);
 }
 
 int xkcp_parse_param(const char *filename)
@@ -335,10 +478,20 @@ int xkcp_parse_param(const char *filename)
 		return 1;
 	}
 
+	if (validate_toml_keys(root, "root", is_valid_root_key) < 0) {
+		toml_free(root);
+		return 1;
+	}
+
 	/* 1. Parse [global] section if present: parses daemon/syslog/mon_port + common KCP/server parameters */
 	toml_table_t *global_tab = toml_table_in(root, "global");
 	int has_global_dt = 0;
 	if (global_tab) {
+		if (validate_toml_keys(global_tab, "global", is_valid_global_key) < 0) {
+			toml_free(root);
+			return 1;
+		}
+		parse_int_opt(global_tab, "daemon", NULL, &config.daemon);
 		parse_int_opt(global_tab, "syslog", NULL, &config.syslog);
 		parse_int_opt(global_tab, "mon_port", "monport", &config.mon_port);
 		int dbglvl = -1;
@@ -349,6 +502,10 @@ int xkcp_parse_param(const char *filename)
 
 		/* Also populate default config.param from [global] without inferring proxy_type */
 		parse_tunnel_table(global_tab, &config.param, 0, 0);
+		if (validate_parsed_param(&config.param, "global") < 0) {
+			toml_free(root);
+			return 1;
+		}
 	}
 
 	/* 2. Check for [[tunnel]] or [[client]] or [[server]] array of tables */
@@ -356,10 +513,18 @@ int xkcp_parse_param(const char *filename)
 	if (!tunnels_arr) tunnels_arr = toml_array_in(root, "tunnels");
 	if (!tunnels_arr) tunnels_arr = toml_array_in(root, config.is_server ? "server" : "client");
 
-	if (tunnels_arr && toml_array_nelem(tunnels_arr) > 0) {
-		int n = toml_array_nelem(tunnels_arr);
+	int tunnels_count = tunnels_arr ? toml_array_nelem(tunnels_arr) : 0;
+	if (tunnels_count > 0) {
+		int n = tunnels_count;
+		for (int i = 0; i < n; i++) {
+			toml_table_t *tt = toml_table_at(tunnels_arr, i);
+			if (!tt || validate_toml_keys(tt, "tunnel", is_valid_tunnel_key) < 0) {
+				toml_free(root);
+				return 1;
+			}
+		}
 		config.num_tunnels = n;
-		config.tunnels = calloc(n, sizeof(struct xkcp_param));
+		config.tunnels = calloc((size_t)n, sizeof(struct xkcp_param));
 		if (!config.tunnels) {
 			debug(LOG_ERR, "Memory allocation failed for %d tunnels", n);
 			toml_free(root);
@@ -375,12 +540,20 @@ int xkcp_parse_param(const char *filename)
 				snprintf(auto_name, sizeof(auto_name), "tunnel_%d", i + 1);
 				config.tunnels[i].name = strdup(auto_name);
 			}
+			if (validate_parsed_param(&config.tunnels[i], config.tunnels[i].name) < 0) {
+				toml_free(root);
+				return 1;
+			}
 		}
 	} else {
 		/* 3. Fallback: Parse root table directly as single-tunnel configuration */
 		parse_tunnel_table(root, &config.param, 1, has_global_dt);
 		if (!config.param.name)
 			config.param.name = strdup("default");
+		if (validate_parsed_param(&config.param, config.param.name) < 0) {
+			toml_free(root);
+			return 1;
+		}
 		config.num_tunnels = 1;
 		config.tunnels = NULL;
 	}

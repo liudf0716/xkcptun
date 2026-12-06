@@ -177,10 +177,11 @@ tcp_proxy_socks5_read_cb(struct bufferevent *bev, void *ctx)
 			if (len < req_len)
 				return;
 			evbuffer_copyout(input, buf, req_len);
-			if (dlen >= sizeof(thost))
-				dlen = sizeof(thost) - 1;
-			memcpy(thost, buf + 5, dlen);
-			thost[dlen] = '\0';
+			size_t copy_len = (size_t)dlen;
+			if (copy_len >= sizeof(thost))
+				copy_len = sizeof(thost) - 1;
+			memcpy(thost, buf + 5, copy_len);
+			thost[copy_len] = '\0';
 			tport = read_be16(buf + 5 + dlen);
 		} else if (atyp == 4) { /* IPv6 */
 			req_len = 4 + 16 + 2;
@@ -256,8 +257,21 @@ struct xkcp_bpf_tcp_session_val {
 	uint32_t reserved;
 };
 
-typedef char xkcp_assert_tcp_key_sz[(sizeof(struct xkcp_bpf_tcp_session_key) == 8) ? 1 : -1] __attribute__((unused));
-typedef char xkcp_assert_tcp_val_sz[(sizeof(struct xkcp_bpf_tcp_session_val) == 48) ? 1 : -1] __attribute__((unused));
+_Static_assert(sizeof(struct xkcp_bpf_tcp_session_key) == 8, "xkcp_bpf_tcp_session_key size");
+_Static_assert(__builtin_offsetof(struct xkcp_bpf_tcp_session_key, client_ip) == 0, "tcp key client_ip");
+_Static_assert(__builtin_offsetof(struct xkcp_bpf_tcp_session_key, client_port) == 4, "tcp key client_port");
+_Static_assert(__builtin_offsetof(struct xkcp_bpf_tcp_session_key, pad) == 6, "tcp key pad");
+_Static_assert(sizeof(struct xkcp_bpf_tcp_session_val) == 48, "xkcp_bpf_tcp_session_val size");
+_Static_assert(__builtin_offsetof(struct xkcp_bpf_tcp_session_val, orig_dst_ip) == 0, "tcp val orig_dst_ip");
+_Static_assert(__builtin_offsetof(struct xkcp_bpf_tcp_session_val, orig_dst_port) == 4, "tcp val orig_dst_port");
+_Static_assert(__builtin_offsetof(struct xkcp_bpf_tcp_session_val, pad) == 6, "tcp val pad");
+_Static_assert(__builtin_offsetof(struct xkcp_bpf_tcp_session_val, timestamp) == 8, "tcp val timestamp");
+_Static_assert(__builtin_offsetof(struct xkcp_bpf_tcp_session_val, packets) == 16, "tcp val packets");
+_Static_assert(__builtin_offsetof(struct xkcp_bpf_tcp_session_val, bytes) == 24, "tcp val bytes");
+_Static_assert(__builtin_offsetof(struct xkcp_bpf_tcp_session_val, cur_s_bytes) == 32, "tcp val cur_s_bytes");
+_Static_assert(__builtin_offsetof(struct xkcp_bpf_tcp_session_val, prev_s_bytes) == 36, "tcp val prev_s_bytes");
+_Static_assert(__builtin_offsetof(struct xkcp_bpf_tcp_session_val, est_slot) == 40, "tcp val est_slot");
+_Static_assert(__builtin_offsetof(struct xkcp_bpf_tcp_session_val, reserved) == 44, "tcp val reserved");
 
 static int xkcp_lookup_xdns_tcp_session(struct in_addr client_ip, uint16_t client_port, struct sockaddr_in *orig_dst)
 {
@@ -290,6 +304,8 @@ void
 tcp_proxy_accept_cb(struct evconnlistener *listener, evutil_socket_t fd,
     struct sockaddr *a, int slen, void *param)
 {
+	(void)a;
+	(void)slen;
 	struct xkcp_proxy_param *p = param;
 	struct xkcp_tunnel *tunnel = p ? p->tunnel : NULL;
 	struct bufferevent *b_in = NULL;

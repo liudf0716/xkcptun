@@ -10,8 +10,12 @@ VERSION=$(grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' version.h 2>/dev/null | head -n 1
 ARCH=$(dpkg --print-architecture 2>/dev/null || echo "amd64")
 
 echo "=== 正在构建 xkcptun (${VERSION}) ==="
-cmake -B build -S .
-cmake --build build -j$(nproc)
+BUILD_DIR="$(mktemp -d)"
+SERVER_PKG="$(mktemp -d)"
+CLIENT_PKG="$(mktemp -d)"
+trap 'rm -rf "$BUILD_DIR" "$SERVER_PKG" "$CLIENT_PKG"' EXIT
+cmake -B "$BUILD_DIR" -S . -DAUTO_INSTALL_DEPS=OFF
+cmake --build "$BUILD_DIR" -j"$(nproc)"
 
 DIST_DIR="$SCRIPT_DIR/dist"
 mkdir -p "$DIST_DIR"
@@ -20,8 +24,6 @@ mkdir -p "$DIST_DIR"
 # 1. 构建 xkcptun-server deb 包
 # -------------------------------------------------------------
 echo "=== 打包 xkcptun-server ==="
-SERVER_PKG="/tmp/pkg_xkcptun_server"
-rm -rf "$SERVER_PKG"
 mkdir -p "$SERVER_PKG/DEBIAN"
 mkdir -p "$SERVER_PKG/usr/local/bin"
 mkdir -p "$SERVER_PKG/usr/bin"
@@ -29,8 +31,8 @@ mkdir -p "$SERVER_PKG/etc/xkcptun"
 mkdir -p "$SERVER_PKG/lib/systemd/system"
 
 # 二进制文件
-cp build/xkcp_server "$SERVER_PKG/usr/local/bin/"
-cp build/xkcp_spy "$SERVER_PKG/usr/local/bin/"
+cp "$BUILD_DIR/xkcp_server" "$SERVER_PKG/usr/local/bin/"
+cp "$BUILD_DIR/xkcp_spy" "$SERVER_PKG/usr/local/bin/"
 ln -sf /usr/local/bin/xkcp_server "$SERVER_PKG/usr/bin/xkcp_server"
 ln -sf /usr/local/bin/xkcp_spy "$SERVER_PKG/usr/bin/xkcp_spy"
 
@@ -108,15 +110,13 @@ echo "已生成服务端安装包: $SERVER_DEB"
 # 2. 构建 xkcptun-client deb 包
 # -------------------------------------------------------------
 echo "=== 打包 xkcptun-client ==="
-CLIENT_PKG="/tmp/pkg_xkcptun_client"
-rm -rf "$CLIENT_PKG"
 mkdir -p "$CLIENT_PKG/DEBIAN"
 mkdir -p "$CLIENT_PKG/usr/local/bin"
 mkdir -p "$CLIENT_PKG/etc/xkcptun"
 mkdir -p "$CLIENT_PKG/lib/systemd/system"
 
 # 二进制文件
-cp build/xkcp_client "$CLIENT_PKG/usr/local/bin/"
+cp "$BUILD_DIR/xkcp_client" "$CLIENT_PKG/usr/local/bin/"
 
 # 默认客户端配置文件
 cat << 'TOML' > "$CLIENT_PKG/etc/xkcptun/client.toml"

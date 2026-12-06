@@ -1,12 +1,15 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <unistd.h>
+#include <syslog.h>
 
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 
 #include "xkcp_config.h"
+#include "debug.h"
 
 void xkcp_apply_sockbuf_param(int fd, struct xkcp_param *param);
 
@@ -80,10 +83,38 @@ int main(void)
 		expect(rcv <= rmem, "without force, payload stays within rmem_max");
 		printf("fallback path: payload %d <= rmem_max %d (no CAP_NET_ADMIN or force unsupported)\n",
 		       rcv, rmem);
+
+		/* Capture debug(LOG_WARNING, ...) output when clamped below requested */
+		FILE *cap = tmpfile();
+		expect(cap != NULL, "tmpfile for warning capture");
+		fflush(stderr);
+		int saved_err = dup(STDERR_FILENO);
+		expect(saved_err >= 0, "dup stderr");
+		expect(dup2(fileno(cap), STDERR_FILENO) >= 0, "redirect stderr");
+		int saved_lvl = debugconf.debuglevel;
+		int saved_log_err = debugconf.log_stderr;
+		debugconf.debuglevel = LOG_WARNING;
+		debugconf.log_stderr = 1;
+
+		xkcp_apply_sockbuf_param(fd, &param);
+		fflush(stderr);
+
+		debugconf.debuglevel = saved_lvl;
+		debugconf.log_stderr = saved_log_err;
+		dup2(saved_err, STDERR_FILENO);
+		close(saved_err);
+
+		rewind(cap);
+		char wbuf[1024] = {0};
+		size_t wn = fread(wbuf, 1, sizeof(wbuf) - 1, cap);
+		fclose(cap);
+		expect(wn > 0 && strstr(wbuf, "effective SO_RCVBUF payload") != NULL,
+		       "clamped SO_RCVBUF emits actionable warning");
 	} else {
 		printf("skip rmem_max check (sysctl unreadable); payload %d\n", rcv);
 	}
 
+	close(fd);
 	printf("test_sockbuf PASSED\n");
 	return 0;
 }

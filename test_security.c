@@ -17,6 +17,37 @@
 #include "xkcp_config.h"
 #include "xkcp_util.h"
 
+#if defined(__linux__) && defined(__has_include)
+#if __has_include("../xdns-bpf/src/xdns_bpf.h")
+#include "../xdns-bpf/src/xdns_bpf.h"
+_Static_assert(sizeof(struct xdns_tcp_session_key) == 8, "cross-repo xdns_tcp_session_key size");
+_Static_assert(__builtin_offsetof(struct xdns_tcp_session_key, client_ip) == 0, "cross-repo tcp_key.client_ip");
+_Static_assert(__builtin_offsetof(struct xdns_tcp_session_key, client_port) == 4, "cross-repo tcp_key.client_port");
+_Static_assert(__builtin_offsetof(struct xdns_tcp_session_key, pad) == 6, "cross-repo tcp_key.pad");
+
+_Static_assert(sizeof(struct xdns_tcp_session_val) == 48, "cross-repo xdns_tcp_session_val size");
+_Static_assert(__builtin_offsetof(struct xdns_tcp_session_val, orig_dst_ip) == 0, "cross-repo tcp_val.orig_dst_ip");
+_Static_assert(__builtin_offsetof(struct xdns_tcp_session_val, orig_dst_port) == 4, "cross-repo tcp_val.orig_dst_port");
+_Static_assert(__builtin_offsetof(struct xdns_tcp_session_val, pad) == 6, "cross-repo tcp_val.pad");
+_Static_assert(__builtin_offsetof(struct xdns_tcp_session_val, timestamp) == 8, "cross-repo tcp_val.timestamp");
+_Static_assert(__builtin_offsetof(struct xdns_tcp_session_val, packets) == 16, "cross-repo tcp_val.packets");
+_Static_assert(__builtin_offsetof(struct xdns_tcp_session_val, bytes) == 24, "cross-repo tcp_val.bytes");
+_Static_assert(__builtin_offsetof(struct xdns_tcp_session_val, cur_s_bytes) == 32, "cross-repo tcp_val.cur_s_bytes");
+_Static_assert(__builtin_offsetof(struct xdns_tcp_session_val, prev_s_bytes) == 36, "cross-repo tcp_val.prev_s_bytes");
+_Static_assert(__builtin_offsetof(struct xdns_tcp_session_val, est_slot) == 40, "cross-repo tcp_val.est_slot");
+_Static_assert(__builtin_offsetof(struct xdns_tcp_session_val, reserved) == 44, "cross-repo tcp_val.reserved");
+
+_Static_assert(sizeof(struct xdns_udp_nat_val) == 24, "cross-repo xdns_udp_nat_val size");
+_Static_assert(__builtin_offsetof(struct xdns_udp_nat_val, client_ip) == 0, "cross-repo udp_val.client_ip");
+_Static_assert(__builtin_offsetof(struct xdns_udp_nat_val, orig_dst_ip) == 4, "cross-repo udp_val.orig_dst_ip");
+_Static_assert(__builtin_offsetof(struct xdns_udp_nat_val, client_port) == 8, "cross-repo udp_val.client_port");
+_Static_assert(__builtin_offsetof(struct xdns_udp_nat_val, orig_dst_port) == 10, "cross-repo udp_val.orig_dst_port");
+_Static_assert(__builtin_offsetof(struct xdns_udp_nat_val, mapped_sport) == 12, "cross-repo udp_val.mapped_sport");
+_Static_assert(__builtin_offsetof(struct xdns_udp_nat_val, pad) == 14, "cross-repo udp_val.pad");
+_Static_assert(__builtin_offsetof(struct xdns_udp_nat_val, timestamp) == 16, "cross-repo udp_val.timestamp");
+#endif
+#endif
+
 static int g_fec_out_cnt = 0;
 static void fec_cnt_cb(void *user, const char *pkt, int len)
 {
@@ -767,6 +798,100 @@ static void test_server_forward_data_hardening(void)
 	printf("test_server_forward_data_hardening PASSED!\n");
 }
 
+static void test_deadlink_bpf_cache_and_demux(void)
+{
+	/* 1. Default dead_link == 50 & immediate kcp->state == (IUINT32)-1 teardown */
+	struct xkcp_param p;
+	xkcp_param_init(&p);
+	assert(p.dead_link == 50);
+
+	/* 2. Deep clone independence for proto = "both" */
+	free(p.proto);
+	p.proto = strdup("both");
+	p.name = strdup("dual_tun");
+	struct xkcp_param c1, c2;
+	xkcp_param_clone(&c1, &p);
+	xkcp_param_clone(&c2, &p);
+	free(c1.proto); c1.proto = strdup("tcp");
+	free(c2.proto); c2.proto = strdup("udp");
+	xkcp_param_free(&p);
+	assert(strcmp(c1.proto, "tcp") == 0 && strcmp(c1.name, "dual_tun") == 0);
+	assert(strcmp(c2.proto, "udp") == 0 && strcmp(c2.name, "dual_tun") == 0);
+	xkcp_param_free(&c1);
+	xkcp_param_free(&c2);
+
+	/* 3. Dead-link xmit_limit & 30s silent-peer teardown in xkcp_update_task_list */
+	struct xkcp_tunnel tunnel;
+	memset(&tunnel, 0, sizeof(tunnel));
+	snprintf(tunnel.name, sizeof(tunnel.name), "deadlink_tun");
+	xkcp_param_init(&tunnel.param);
+	iqueue_init(&tunnel.client_task_list);
+
+	struct xkcp_task *td = make_test_server_task(&tunnel, 301);
+	td->user_owned = 0; /* client-style ownership so puser freed manually after check */
+	void *saved_user = td->kcp->user;
+	td->kcp->state = (IUINT32)-1;
+	xkcp_update_task_list(&tunnel.client_task_list, &tunnel.param);
+	assert(iqueue_is_empty(&tunnel.client_task_list));
+	free(saved_user);
+
+	struct xkcp_task *tsilent = make_test_server_task(&tunnel, 302);
+	tsilent->user_owned = 0;
+	saved_user = tsilent->kcp->user;
+	assert(ikcp_send(tsilent->kcp, "PING", 4) == 0);
+	tsilent->last_recv = iclock() - 35000U; /* > 30000ms XKCP_DEAD_LINK_TIMEOUT_MS */
+	xkcp_update_task_list(&tunnel.client_task_list, &tunnel.param);
+	assert(iqueue_is_empty(&tunnel.client_task_list));
+	free(saved_user);
+
+	/* 4. 5s XKCP_UNAUTH_TIMEOUT_SEC reaping vs authenticated 60s retention */
+	struct xkcp_task *tunauth = make_test_server_task(&tunnel, 303);
+	struct xkcp_task *tauth = make_test_server_task(&tunnel, 304);
+	tauth->handshake_done = 1;
+	IUINT32 back6s = iclock() - 6000U;
+	tunauth->last_active = back6s;
+	tauth->last_active = back6s;
+	xkcp_task_check_timeout_val(&tunnel.client_task_list, 60);
+	assert(get_task_list_size(&tunnel.client_task_list) == 1);
+	assert(xkcp_forward_close_session(tauth) == 0);
+	xkcp_param_free(&tunnel.param);
+
+	/* 5. 'XU' (0x5558) KCP conv demux safety */
+	unsigned char kcp_pkt[32];
+	memset(kcp_pkt, 0, sizeof(kcp_pkt));
+	kcp_pkt[0] = 'X';
+	kcp_pkt[1] = 'U';
+	kcp_pkt[2] = 0x02; /* collides with XKCP_UDP_VER_2 byte offset! */
+	uint8_t kcp_cmds[] = { IKCP_CMD_PUSH, IKCP_CMD_ACK, IKCP_CMD_WASK, IKCP_CMD_WINS };
+	for (size_t i = 0; i < sizeof(kcp_cmds); i++) {
+		kcp_pkt[3] = kcp_cmds[i];
+		kcp_pkt[4] = kcp_cmds[i];
+		assert(xkcp_udp_is_req_pkt((const char *)kcp_pkt, sizeof(kcp_pkt)) == 0);
+		assert(xkcp_udp_is_resp_pkt((const char *)kcp_pkt, sizeof(kcp_pkt)) == 0);
+	}
+
+	/* 6. xkcp_bpf_map_lookup parameter & undersized buffer validation */
+#ifdef __linux__
+	struct xkcp_bpf_map_cache cache = {
+		.fd = -1,
+		.map_name = "nonexistent_xdns_test_map_99999",
+		.key_size = 8,
+		.min_val_size = 16,
+		.max_val_size = 48,
+	};
+	uint64_t dummy_key = 1;
+	unsigned char small_val[16];
+	unsigned char full_val[48];
+	assert(xkcp_bpf_map_lookup(NULL, &dummy_key, full_val, sizeof(full_val)) == -1);
+	assert(xkcp_bpf_map_lookup(&cache, &dummy_key, small_val, sizeof(small_val)) == -1);
+	assert(xkcp_bpf_map_lookup(&cache, &dummy_key, full_val, sizeof(full_val)) == -1);
+	assert(cache.fd == -1);
+#endif
+
+	xkcp_cleanup_udp_queue();
+	printf("test_deadlink_bpf_cache_and_demux PASSED!\n");
+}
+
 int main(void)
 {
 	test_fec_hardening();
@@ -774,6 +899,7 @@ int main(void)
 	test_auth_replay_and_proto();
 	test_config_and_get_iface_ip();
 	test_server_forward_data_hardening();
+	test_deadlink_bpf_cache_and_demux();
 	printf("All test_security suites PASSED!\n");
 	return 0;
 }

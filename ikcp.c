@@ -179,6 +179,7 @@ static IKCPSEG* ikcp_segment_new(ikcpcb *kcp, int size)
 // delete a segment
 static void ikcp_segment_delete(ikcpcb *kcp, IKCPSEG *seg)
 {
+	(void)kcp;
 	ikcp_free(seg);
 }
 
@@ -215,6 +216,8 @@ static int ikcp_output(ikcpcb *kcp, const void *data, int size)
 // output queue
 void ikcp_qprint(const char *name, const struct IQUEUEHEAD *head)
 {
+	(void)name;
+	(void)head;
 #if 0
 	const struct IQUEUEHEAD *p;
 	printf("<%s>: [", name);
@@ -367,7 +370,8 @@ int ikcp_recv(ikcpcb *kcp, char *buffer, int len)
 	int peeksize;
 	int recover = 0;
 	IKCPSEG *seg;
-	assert(kcp);
+	if (!kcp)
+		return -1;
 
 	if (iqueue_is_empty(&kcp->rcv_queue))
 		return -1;
@@ -413,7 +417,8 @@ int ikcp_recv(ikcpcb *kcp, char *buffer, int len)
 			break;
 	}
 
-	assert(len == peeksize);
+	if (len != peeksize)
+		return -2;
 
 	// move available data from rcv_buf -> rcv_queue
 	while (! iqueue_is_empty(&kcp->rcv_buf)) {
@@ -449,7 +454,8 @@ int ikcp_peeksize(const ikcpcb *kcp)
 	IKCPSEG *seg;
 	int length = 0;
 
-	assert(kcp);
+	if (!kcp)
+		return -1;
 
 	if (iqueue_is_empty(&kcp->rcv_queue)) return -1;
 
@@ -476,7 +482,8 @@ int ikcp_send(ikcpcb *kcp, const char *buffer, int len)
 	IKCPSEG *seg;
 	int count, i;
 
-	assert(kcp->mss > 0);
+	if (!kcp || kcp->mss <= 0)
+		return -1;
 	if (len < 0) return -1;
 
 	// append to previous segment in streaming mode (if possible)
