@@ -10,17 +10,18 @@ DIST_DIR="$SCRIPT_DIR/dist"
 mkdir -p "$DIST_DIR"
 
 echo "=== 正在构建 xkcptun (${VERSION}) ==="
-cmake -B build -S .
-cmake --build build -j$(nproc)
+BUILD_DIR="$(mktemp -d)"
+PKGDIR="$(mktemp -d)"
+trap 'rm -rf "$BUILD_DIR" "$PKGDIR"' EXIT
+cmake -B "$BUILD_DIR" -S . -DAUTO_INSTALL_DEPS=OFF
+cmake --build "$BUILD_DIR" -j"$(nproc)"
 
 # 打包 client pkg.tar.zst
-PKGDIR="/tmp/arch_xkcptun_client"
-rm -rf "$PKGDIR"
 mkdir -p "$PKGDIR/usr/bin"
 mkdir -p "$PKGDIR/etc/xkcptun"
 mkdir -p "$PKGDIR/usr/lib/systemd/system"
 
-cp build/xkcp_client "$PKGDIR/usr/bin/"
+cp "$BUILD_DIR/xkcp_client" "$PKGDIR/usr/bin/"
 
 cat << 'TOML' > "$PKGDIR/etc/xkcptun/client.toml"
 [global]
@@ -72,7 +73,7 @@ builddate = ${BUILDDATE}
 packager = liudf0716 <liudf0716@gmail.com>
 size = 140000
 arch = x86_64
-license = MIT
+license = GPL3
 depend = libevent
 backup = etc/xkcptun/client.toml
 PKGINFO

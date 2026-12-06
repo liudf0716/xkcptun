@@ -3,6 +3,15 @@ syslog = false
 mon_port = 9086
 remote_addr = "172.96.252.145"
 remote_port = 9089
+mode = "fast3"
+fec = 1
+sndwnd = 1024
+rcvwnd = 1024
+data_shard = 10
+parity_shard = 3
+pacing = 128
+loss_ctrl = 0
+sock_buf = 4194304
 
 [[tunnel]]
 name = "ssh_tunnel"

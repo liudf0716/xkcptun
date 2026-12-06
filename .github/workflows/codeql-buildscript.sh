@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
+set -eu
 
-sudo apt-get -y install libevent-dev
-mkdir build && cd build
-cmake -DBUILD_STATIC_LINK=yes ..
-make
+sudo apt-get update && sudo apt-get -y install libevent-dev
+cmake -B build -S . -DAUTO_INSTALL_DEPS=OFF
+cmake --build build -j"$(nproc)"

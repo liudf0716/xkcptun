@@ -1,7 +1,2 @@
-# xkcptun Project Guidelines
-
-## Git Commit Rules
-- **Always use `-s` (Signed-off-by)** when committing changes:
-  ```bash
-  git commit -s -m "..."
-  ```
+cmake -B build -DAUTO_INSTALL_DEPS=OFF && cmake --build build -j4
+ctest --test-dir build --output-on-failure

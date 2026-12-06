@@ -8,6 +8,10 @@
 #include "xkcp_proto.h"
 #include "xkcp_auth.h"
 
+#ifndef XKCP_SOURCE_DIR
+#define XKCP_SOURCE_DIR "."
+#endif
+
 static void test_proto_handshake(void)
 {
 	char buf[XKCP_MAX_HDR_LEN];
@@ -303,6 +307,169 @@ int main(void)
 	xkcp_free_config();
 	remove(addr_toml);
 	printf("test_local_address_aliases PASSED!\n");
+
+	/* 7. Reject unknown/misspelled TOML keys (e.g. BENCHMARK.md's "losscntl") */
+	{
+		const char *bad_keys[] = {
+			"[global]\nlosscntl = 1\n",
+			"[global]\nremote_addr = \"127.0.0.1\"\n[[tunnel]]\nlocal_port = 2222\nunknown_knob = 42\n",
+			"bogus_root_key = \"nope\"\n",
+			"[global]\nallow_legacy_udp = 1\n",
+			"[global]\nremote_addr = \"127.0.0.1\"\n[[tunnel]]\nlocal_port = 2222\nallowlegacyudp = true\n",
+		};
+		const char *bad_path = "/tmp/test_xkcp_bad_key.toml";
+		for (size_t i = 0; i < sizeof(bad_keys) / sizeof(bad_keys[0]); i++) {
+			fp = fopen(bad_path, "w");
+			assert(fp != NULL);
+			fputs(bad_keys[i], fp);
+			fclose(fp);
+			config_init();
+			assert(xkcp_parse_param(bad_path) != 0);
+			xkcp_free_config();
+		}
+		remove(bad_path);
+	}
+	printf("test_unknown_toml_keys PASSED!\n");
+
+	/* 8. Validate FEC shard bounds (data_shard >= 1, parity_shard >= 0, data_shard + parity_shard <= 64) */
+	{
+		const char *fec_path = "/tmp/test_xkcp_fec_bounds.toml";
+		const char *bad_fec[] = {
+			"[global]\nfec = 1\ndata_shard = 50\nparity_shard = 20\n",
+			"[global]\nfec = 1\ndata_shard = 0\nparity_shard = 3\n",
+			"[global]\nfec = 1\ndata_shard = 10\nparity_shard = -1\n",
+			"[global]\nremote_addr = \"127.0.0.1\"\nremote_port = 9089\n[[tunnel]]\nlocal_port = 2222\nfec = 1\ndata_shard = 64\nparity_shard = 1\n",
+		};
+		for (size_t i = 0; i < sizeof(bad_fec) / sizeof(bad_fec[0]); i++) {
+			fp = fopen(fec_path, "w");
+			assert(fp != NULL);
+			fputs(bad_fec[i], fp);
+			fclose(fp);
+			config_init();
+			assert(xkcp_parse_param(fec_path) != 0);
+			xkcp_free_config();
+		}
+
+		/* Exact 64-shard boundary (32 + 32) succeeds */
+		fp = fopen(fec_path, "w");
+		assert(fp != NULL);
+		fputs("[global]\nfec = 1\ndata_shard = 32\nparity_shard = 32\n", fp);
+		fclose(fp);
+		config_init();
+		assert(xkcp_parse_param(fec_path) == 0);
+		cfg = xkcp_get_config();
+		assert(cfg->param.data_shard == 32 && cfg->param.parity_shard == 32);
+		xkcp_free_config();
+		remove(fec_path);
+	}
+	printf("test_fec_shard_bounds PASSED!\n");
+
+	/* 9. Custom KCP timing without mode is preserved (not clobbered by fast3) + mode="manual" + bad mode reject */
+	{
+		const char *mode_path = "/tmp/test_xkcp_custom_mode.toml";
+		fp = fopen(mode_path, "w");
+		assert(fp != NULL);
+		fprintf(fp,
+			"[global]\n"
+			"remote_addr = \"127.0.0.1\"\n"
+			"remote_port = 9089\n"
+			"nodelay = 0\n"
+			"interval = 40\n"
+			"resend = 1\n"
+			"nc = 0\n"
+			"[[tunnel]]\n"
+			"name = \"inherit_custom\"\n"
+			"local_port = 3001\n"
+			"[[tunnel]]\n"
+			"name = \"preset_plus_override\"\n"
+			"local_port = 3002\n"
+			"mode = \"fast2\"\n"
+			"interval = 15\n"
+			"[[tunnel]]\n"
+			"name = \"explicit_manual\"\n"
+			"local_port = 3003\n"
+			"mode = \"manual\"\n"
+			"nodelay = 1\n"
+			"interval = 25\n"
+			"resend = 3\n"
+			"nc = 1\n"
+		);
+		fclose(fp);
+
+		config_init();
+		assert(xkcp_parse_param(mode_path) == 0);
+		cfg = xkcp_get_config();
+		assert(cfg->num_tunnels == 3);
+		assert(strcmp(cfg->tunnels[0].mode, "manual") == 0);
+		assert(cfg->tunnels[0].nodelay == 0 && cfg->tunnels[0].interval == 40 &&
+		       cfg->tunnels[0].resend == 1 && cfg->tunnels[0].nc == 0);
+		assert(strcmp(cfg->tunnels[1].mode, "fast2") == 0);
+		assert(cfg->tunnels[1].nodelay == 1 && cfg->tunnels[1].interval == 15 &&
+		       cfg->tunnels[1].resend == 2 && cfg->tunnels[1].nc == 0);
+		assert(strcmp(cfg->tunnels[2].mode, "manual") == 0);
+		assert(cfg->tunnels[2].nodelay == 1 && cfg->tunnels[2].interval == 25 &&
+		       cfg->tunnels[2].resend == 3 && cfg->tunnels[2].nc == 1);
+		xkcp_free_config();
+
+		/* Invalid mode name must fail parse */
+		fp = fopen(mode_path, "w");
+		assert(fp != NULL);
+		fputs("[global]\nmode = \"turbo_nonexistent\"\n", fp);
+		fclose(fp);
+		config_init();
+		assert(xkcp_parse_param(mode_path) != 0);
+		xkcp_free_config();
+		remove(mode_path);
+	}
+	printf("test_custom_mode_precedence PASSED!\n");
+
+	/* 10. Parse all 18 repository .toml configs and verify golden preset invariants */
+	{
+		static const struct {
+			const char *rel;
+			int is_server;
+		} repo_tomls[] = {
+			{ "client.toml", 0 },
+			{ "server.toml", 1 },
+			{ "benchmark_configs/01_normal/client.toml", 0 },
+			{ "benchmark_configs/01_normal/server.toml", 1 },
+			{ "benchmark_configs/02_fast/client.toml", 0 },
+			{ "benchmark_configs/02_fast/server.toml", 1 },
+			{ "benchmark_configs/03_fast2/client.toml", 0 },
+			{ "benchmark_configs/03_fast2/server.toml", 1 },
+			{ "benchmark_configs/04_fast3_nofec/client.toml", 0 },
+			{ "benchmark_configs/04_fast3_nofec/server.toml", 1 },
+			{ "benchmark_configs/05_fast3_fec10_3_golden/client.toml", 0 },
+			{ "benchmark_configs/05_fast3_fec10_3_golden/server.toml", 1 },
+			{ "benchmark_configs/06_fast3_fec5_2_high_loss/client.toml", 0 },
+			{ "benchmark_configs/06_fast3_fec5_2_high_loss/server.toml", 1 },
+			{ "benchmark_configs/07_fast3_fec10_3_wnd512/client.toml", 0 },
+			{ "benchmark_configs/07_fast3_fec10_3_wnd512/server.toml", 1 },
+			{ "benchmark_configs/08_fast3_fec10_3_wnd2048/client.toml", 0 },
+			{ "benchmark_configs/08_fast3_fec10_3_wnd2048/server.toml", 1 },
+		};
+		for (size_t i = 0; i < sizeof(repo_tomls) / sizeof(repo_tomls[0]); i++) {
+			char full[512];
+			snprintf(full, sizeof(full), "%s/%s", XKCP_SOURCE_DIR, repo_tomls[i].rel);
+			cfg = xkcp_get_config();
+			cfg->is_server = repo_tomls[i].is_server;
+			config_init();
+			assert(xkcp_parse_param(full) == 0);
+			if (strstr(repo_tomls[i].rel, "05_fast3_fec10_3_golden") != NULL) {
+				struct xkcp_param *gp = cfg->tunnels ? &cfg->tunnels[0] : &cfg->param;
+				assert(strcmp(gp->mode, "fast3") == 0);
+				assert(gp->fec == 1);
+				assert(gp->data_shard == 10);
+				assert(gp->parity_shard == 3);
+				assert(gp->sndwnd == 1024);
+				assert(gp->rcvwnd == 1024);
+				assert(gp->pacing == 128);
+			}
+			xkcp_free_config();
+		}
+		xkcp_get_config()->is_server = 0;
+	}
+	printf("test_all_repo_tomls PASSED!\n");
 
 	printf("All TOML parser & Dynamic Destination unit tests PASSED successfully!\n");
 	return 0;
