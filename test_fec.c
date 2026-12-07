@@ -71,6 +71,209 @@ static unsigned int rnd(void)
 	return rnd_state >> 16;
 }
 
+/* Reference byte-by-byte GF(2^8) (poly 0x11d) for bit-exact parity checks */
+static uint8_t ref_gf_exp[512];
+static uint8_t ref_gf_log[256];
+static int ref_gf_ready = 0;
+
+static void ref_gf_init(void)
+{
+	int i, x = 1;
+	if (ref_gf_ready)
+		return;
+	for (i = 0; i < 255; i++) {
+		ref_gf_exp[i] = (uint8_t)x;
+		ref_gf_log[x] = (uint8_t)i;
+		x <<= 1;
+		if (x & 0x100)
+			x ^= 0x11d;
+	}
+	for (; i < 512; i++)
+		ref_gf_exp[i] = ref_gf_exp[i - 255];
+	ref_gf_ready = 1;
+}
+
+static uint8_t ref_gmul(uint8_t a, uint8_t b)
+{
+	if (!a || !b)
+		return 0;
+	return ref_gf_exp[ref_gf_log[a] + ref_gf_log[b]];
+}
+
+static uint8_t ref_ginv(uint8_t a)
+{
+	return ref_gf_exp[255 - ref_gf_log[a]];
+}
+
+/* Verify that fec_conn_encode produces bit-identical parity bytes to naive
+ * reference gmul across SIMD/scalar tail lengths and (k, r) combinations,
+ * and that fec_conn_decode reconstructs erasures bit-identically. */
+static int test_ref_bit_exact(void)
+{
+	static const int configs[][2] = {
+		{1, 1}, {3, 2}, {4, 3}, {10, 3}, {20, 5}, {32, 8}, {50, 14}
+	};
+	static const int lengths[] = {
+		1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 511, 1350, 1400
+	};
+	int ci, li, fails = 0;
+
+	ref_gf_init();
+
+	for (ci = 0; ci < (int)(sizeof(configs) / sizeof(configs[0])); ci++) {
+		int k = configs[ci][0];
+		int r = configs[ci][1];
+		struct fec_conn *enc = fec_conn_new(k, r, 1400);
+		struct fec_conn *dec = fec_conn_new(k, r, 1400);
+
+		if (!enc || !dec) {
+			fec_conn_free(enc);
+			fec_conn_free(dec);
+			return 1;
+		}
+
+		for (li = 0; li < (int)(sizeof(lengths) / sizeof(lengths[0])); li++) {
+			int base_len = lengths[li];
+			struct caplist sent = {0};
+			struct outlist out = {0};
+			char *orig[FEC_SHARD_MAX];
+			int olen[FEC_SHARD_MAX];
+			int width = 0;
+			int i, j, w;
+
+			for (i = 0; i < k; i++) {
+				/* mix exact boundary length and shorter shards */
+				int plen = (i == 0) ? base_len : ((base_len > 1 && (i & 1)) ? (base_len - (i % base_len)) : base_len);
+				if (plen < 1)
+					plen = 1;
+				olen[i] = plen;
+				orig[i] = malloc((size_t)plen);
+				for (j = 0; j < plen; j++)
+					orig[i][j] = (char)(rnd() & 0xff);
+				if (plen + 2 > width)
+					width = plen + 2;
+				fec_conn_encode(enc, orig[i], plen, cap_add, &sent);
+			}
+
+			if (sent.n != k + r) {
+				fprintf(stderr, "FAIL ref bit-exact k=%d r=%d len=%d: sent.n=%d\n",
+					k, r, base_len, sent.n);
+				fails++;
+			} else {
+				uint8_t *ref_par = calloc((size_t)width, 1);
+				for (i = 0; i < r; i++) {
+					const char *got_pkt = sent.pkts[k + i].data;
+					int got_len = sent.pkts[k + i].len;
+					memset(ref_par, 0, (size_t)width);
+					for (j = 0; j < k; j++) {
+						uint8_t cf = ref_ginv((uint8_t)(i ^ (r + j)));
+						uint8_t plen_hi = (uint8_t)(olen[j] >> 8);
+						uint8_t plen_lo = (uint8_t)(olen[j] & 0xff);
+						ref_par[0] ^= ref_gmul(cf, plen_hi);
+						ref_par[1] ^= ref_gmul(cf, plen_lo);
+						for (w = 0; w < olen[j]; w++)
+							ref_par[2 + w] ^= ref_gmul(cf, (uint8_t)orig[j][w]);
+					}
+					if (got_len != FEC_HDR_SIZE + width ||
+					    memcmp(got_pkt + FEC_HDR_SIZE, ref_par, (size_t)width) != 0) {
+						fprintf(stderr, "FAIL ref bit-exact parity mismatch k=%d r=%d len=%d row=%d\n",
+							k, r, base_len, i);
+						fails++;
+						break;
+					}
+				}
+				free(ref_par);
+
+				/* Erase first r data shards and decode */
+				out.expect = k;
+				out.data = calloc((size_t)k, sizeof(char *));
+				out.lens = calloc((size_t)k, sizeof(int));
+				for (i = r; i < k + r; i++)
+					fec_conn_decode(dec, sent.pkts[i].data, sent.pkts[i].len,
+							out_collect, &out);
+				if (out.n != k) {
+					fprintf(stderr, "FAIL ref bit-exact decode k=%d r=%d len=%d: out.n=%d\n",
+						k, r, base_len, out.n);
+					fails++;
+				} else {
+					int *used = calloc((size_t)k, sizeof(int));
+					for (i = 0; i < k; i++) {
+						int match = 0;
+						for (j = 0; j < k; j++) {
+							if (!used[j] && out.lens[j] == olen[i] &&
+							    memcmp(out.data[j], orig[i], (size_t)olen[i]) == 0) {
+								used[j] = 1;
+								match = 1;
+								break;
+							}
+						}
+						if (!match) {
+							fprintf(stderr, "FAIL ref bit-exact recover mismatch k=%d r=%d len=%d shard=%d\n",
+								k, r, base_len, i);
+							fails++;
+							break;
+						}
+					}
+					free(used);
+				}
+				for (i = 0; i < k; i++)
+					free(out.data[i]);
+				free(out.data);
+				free(out.lens);
+			}
+
+			for (i = 0; i < k; i++)
+				free(orig[i]);
+			cap_free(&sent);
+		}
+		fec_conn_free(enc);
+		fec_conn_free(dec);
+	}
+
+	/* High-rate (>64 groups within 1 ms) FIFO ring wrap stress test */
+	{
+		const int k = 10, r = 3, ring_groups = 128, total_groups = 1024;
+		struct fec_conn *enc = fec_conn_new(k, r, 256);
+		struct fec_conn *dec = fec_conn_new(k, r, 256);
+		struct caplist stream = {0};
+		struct outlist out = {0};
+		char pkt[128];
+		int g, i;
+
+		for (g = 0; g < ring_groups; g++) {
+			for (i = 0; i < k; i++) {
+				memset(pkt, (g + i) & 0xff, sizeof(pkt));
+				fec_conn_encode(enc, pkt, sizeof(pkt), cap_add, &stream);
+			}
+		}
+
+		out.expect = total_groups * k;
+		out.data = calloc((size_t)out.expect, sizeof(char *));
+		out.lens = calloc((size_t)out.expect, sizeof(int));
+		for (g = 0; g < total_groups; g++) {
+			int base = (g % ring_groups) * (k + r);
+			for (i = r; i < k + r; i++)
+				fec_conn_decode(dec, stream.pkts[base + i].data,
+						stream.pkts[base + i].len,
+						out_collect, &out);
+		}
+		if (out.n != out.expect) {
+			fprintf(stderr, "FAIL high-rate FIFO ring test: decoded %d pkts, want %d\n",
+				out.n, out.expect);
+			fails++;
+		}
+		for (i = 0; i < out.expect; i++)
+			free(out.data[i]);
+		free(out.data);
+		free(out.lens);
+		cap_free(&stream);
+		fec_conn_free(enc);
+		fec_conn_free(dec);
+	}
+
+	return fails;
+}
+
 /* test one group: k originals -> sent packets -> erase subset -> decode */
 static int run_case(int k, int r, uint64_t erase_mask, int shuffle, int dup,
 		    int payload_max)
@@ -223,6 +426,8 @@ int main(void)
 	}
 
 	printf("fec tests: %ld cases, %d failures\n", cases, fails);
+
+	fails += test_ref_bit_exact();
 
 	/* Regression test: partial group tick flush after a larger full group
 	 * must not leak stale shard lengths or payload bytes into parity */

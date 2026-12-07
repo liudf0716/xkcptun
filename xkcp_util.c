@@ -1281,6 +1281,43 @@ void xkcp_cleanup_udp_queue(void)
 	}
 }
 
+int xkcp_resolve_redir_target(xkcp_redir_lookup_fn ebpf_fn, void *ebpf_ctx,
+			      xkcp_redir_lookup_fn so_orig_fn, void *so_orig_ctx,
+			      uint16_t local_port,
+			      char *thost, size_t thost_sz, uint16_t *tport_out)
+{
+	struct sockaddr_in orig_dst;
+
+	if (!thost || thost_sz == 0 || !tport_out)
+		return 0;
+
+	/* 1. Try querying xdns_tcp_sessions eBPF map first */
+	if (ebpf_fn) {
+		memset(&orig_dst, 0, sizeof(orig_dst));
+		if (ebpf_fn(ebpf_ctx, &orig_dst) == 0 && orig_dst.sin_family == AF_INET) {
+			if (inet_ntop(AF_INET, &orig_dst.sin_addr, thost, (socklen_t)thost_sz)) {
+				*tport_out = ntohs(orig_dst.sin_port);
+				return 1;
+			}
+		}
+	}
+
+	/* 2. Fallback to Netfilter SO_ORIGINAL_DST (rejecting self-redirect to local_port) */
+	if (so_orig_fn) {
+		memset(&orig_dst, 0, sizeof(orig_dst));
+		if (so_orig_fn(so_orig_ctx, &orig_dst) == 0 && orig_dst.sin_family == AF_INET) {
+			uint16_t port = ntohs(orig_dst.sin_port);
+			if (port != local_port &&
+			    inet_ntop(AF_INET, &orig_dst.sin_addr, thost, (socklen_t)thost_sz)) {
+				*tport_out = port;
+				return 2;
+			}
+		}
+	}
+
+	return 0;
+}
+
 int xkcp_main(int argc, char **argv)
 {
 	config_init();

@@ -370,7 +370,7 @@ int ikcp_recv(ikcpcb *kcp, char *buffer, int len)
 	int peeksize;
 	int recover = 0;
 	IKCPSEG *seg;
-	if (!kcp)
+	if (!kcp || len == INT_MIN)
 		return -1;
 
 	if (iqueue_is_empty(&kcp->rcv_queue))
@@ -1274,9 +1274,9 @@ IUINT32 ikcp_check(const ikcpcb *kcp, IUINT32 current)
 int ikcp_setmtu(ikcpcb *kcp, int mtu)
 {
 	char *buffer;
-	if (mtu < 50 || mtu < (int)IKCP_OVERHEAD) 
+	if (!kcp || mtu < 50 || mtu < (int)IKCP_OVERHEAD || mtu > 65535)
 		return -1;
-	buffer = (char*)ikcp_malloc((mtu + IKCP_OVERHEAD) * 3);
+	buffer = (char*)ikcp_malloc(((size_t)mtu + IKCP_OVERHEAD) * 3);
 	if (buffer == NULL) 
 		return -2;
 	kcp->mtu = mtu;
