@@ -9,13 +9,47 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
-          fetch-depth: 2
+          fetch-depth: 0
 
       - name: Check DCO Signed-off-by trailer
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          git log -1 --format=%B | grep -Eq '^Signed-off-by: .+ <.+@.+>'
+          zero_sha="0000000000000000000000000000000000000000"
+          commits=""
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if git rev-parse --verify -q HEAD^2 >/dev/null; then
+              commits=$(git rev-list --no-merges HEAD^1..HEAD^2)
+            elif [ -n "$PR_BASE_SHA" ] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+              commits=$(git rev-list --no-merges "${PR_BASE_SHA}..HEAD")
+            fi
+          elif [ "$EVENT_NAME" = "push" ]; then
+            if [ "${GITHUB_REF:-}" != "refs/heads/${DEFAULT_BRANCH}" ] && \
+               git rev-parse --verify -q "refs/remotes/origin/${DEFAULT_BRANCH}" >/dev/null; then
+              commits=$(git rev-list --no-merges "refs/remotes/origin/${DEFAULT_BRANCH}..HEAD")
+            elif [ -n "$EVENT_BEFORE" ] && [ "$EVENT_BEFORE" != "$zero_sha" ] && \
+                 git cat-file -e "${EVENT_BEFORE}^{commit}" 2>/dev/null; then
+              commits=$(git rev-list --no-merges "${EVENT_BEFORE}..HEAD")
+            fi
+          fi
+          if [ -z "$commits" ]; then
+            if git rev-parse --verify -q HEAD^2 >/dev/null; then
+              commits=$(git rev-list --no-merges HEAD^1..HEAD^2)
+            else
+              commits=$(git rev-parse HEAD)
+            fi
+          fi
+          for c in $commits; do
+            if ! git log -1 --format=%B "$c" | grep -Eq '^Signed-off-by: .+ <.+@.+>'; then
+              echo "ERROR: Commit $c is missing a valid Signed-off-by trailer" >&2
+              exit 1
+            fi
+          done
 
       - name: Install dependencies
         run: |
@@ -24,12 +58,12 @@ jobs:
 
       - name: Build and CTest (Release -Werror)
         run: |
-          cmake -B build -S . -DAUTO_INSTALL_DEPS=OFF
+          cmake -B build -S . -DCMAKE_BUILD_TYPE=Release -DAUTO_INSTALL_DEPS=OFF
           cmake --build build -j"$(nproc)"
           ctest --test-dir build --output-on-failure
 
       - name: Build and CTest (ASan + UBSan)
         run: |
-          cmake -B build-san -S . -DAUTO_INSTALL_DEPS=OFF -DXKCP_SANITIZE=ON
+          cmake -B build-san -S . -DCMAKE_BUILD_TYPE=Debug -DAUTO_INSTALL_DEPS=OFF -DXKCP_SANITIZE=ON
           cmake --build build-san -j"$(nproc)"
           ctest --test-dir build-san --output-on-failure
