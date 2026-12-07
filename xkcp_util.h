@@ -285,6 +285,13 @@ void xkcp_send_tunnel_packet(int fd, const struct sockaddr_in *addr, struct fec_
 void xkcp_fec_tick(struct xkcp_proxy_param *ptr);
 void xkcp_fec_conn_tick(struct fec_conn *fec, int fd, const struct sockaddr_in *addr, struct xkcp_tunnel *tunnel);
 
+/* Transparent redirect target resolution prioritizing eBPF session lookup over SO_ORIGINAL_DST */
+typedef int (*xkcp_redir_lookup_fn)(void *ctx, struct sockaddr_in *out);
+int xkcp_resolve_redir_target(xkcp_redir_lookup_fn ebpf_fn, void *ebpf_ctx,
+			      xkcp_redir_lookup_fn so_orig_fn, void *so_orig_ctx,
+			      uint16_t local_port,
+			      char *thost, size_t thost_sz, uint16_t *tport_out);
+
 int xkcp_main(int argc, char **argv);
 
 void xkcp_setup_signals(struct event_base *base);

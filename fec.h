@@ -73,4 +73,7 @@ void fec_conn_decode(struct fec_conn *c, const char *pkt, int len,
  *    rate (only when the ratio is below the configured parityshard). */
 void fec_conn_tick(struct fec_conn *c, fec_pkt_cb out, void *user);
 
+/* Overflow-safe adaptive loss rate percentage in [0..100]. */
+int fec_adaptive_loss_rate(uint32_t rx_recovered, uint32_t rx_shards);
+
 #endif

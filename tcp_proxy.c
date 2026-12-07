@@ -298,7 +298,23 @@ static int xkcp_lookup_xdns_tcp_session(struct in_addr client_ip, uint16_t clien
 	}
 	return -1;
 }
+
+static int tcp_proxy_ebpf_lookup_cb(void *ctx, struct sockaddr_in *orig_dst)
+{
+	const struct sockaddr_in *client_peer = ctx;
+	return xkcp_lookup_xdns_tcp_session(client_peer->sin_addr, client_peer->sin_port, orig_dst);
+}
 #endif
+
+static int tcp_proxy_so_orig_dst_cb(void *ctx, struct sockaddr_in *orig_dst)
+{
+	evutil_socket_t fd = *(evutil_socket_t *)ctx;
+	socklen_t dlen = sizeof(*orig_dst);
+	if (getsockopt(fd, SOL_IP, SO_ORIGINAL_DST, orig_dst, &dlen) == 0 &&
+	    dlen >= (socklen_t)sizeof(*orig_dst))
+		return 0;
+	return -1;
+}
 
 void
 tcp_proxy_accept_cb(struct evconnlistener *listener, evutil_socket_t fd,
@@ -399,34 +415,25 @@ tcp_proxy_accept_cb(struct evconnlistener *listener, evutil_socket_t fd,
 	int need_header = (tunnel->param.dynamic_target || tunnel->param.target_port > 0 || is_redir || is_static_auth);
 
 	if (is_redir) {
-		struct sockaddr_in orig_dst;
-		socklen_t dlen = sizeof(orig_dst);
-		int found = 0;
+		xkcp_redir_lookup_fn ebpf_fn = NULL;
+		void *ebpf_ctx = NULL;
 #ifdef __linux__
-		/* 1. Try querying xdns_tcp_sessions eBPF map first */
 		if (has_client_peer) {
-			if (xkcp_lookup_xdns_tcp_session(client_peer.sin_addr, client_peer.sin_port, &orig_dst) == 0) {
-				inet_ntop(AF_INET, &orig_dst.sin_addr, thost, sizeof(thost));
-				tport = ntohs(orig_dst.sin_port);
-				found = 1;
-				debug(LOG_INFO, "[%s] conv [%u] eBPF session target [%s]:[%u]",
-				      tunnel->name, conv, thost, tport);
-			}
+			ebpf_fn = tcp_proxy_ebpf_lookup_cb;
+			ebpf_ctx = &client_peer;
 		}
 #endif
-		/* 2. Fallback to Netfilter SO_ORIGINAL_DST */
-		if (!found && getsockopt(fd, SOL_IP, SO_ORIGINAL_DST, &orig_dst, &dlen) == 0 &&
-		    dlen >= (socklen_t)sizeof(orig_dst) && orig_dst.sin_family == AF_INET) {
-			if (ntohs(orig_dst.sin_port) != (uint16_t)tunnel->param.local_port) {
-				inet_ntop(AF_INET, &orig_dst.sin_addr, thost, sizeof(thost));
-				tport = ntohs(orig_dst.sin_port);
-				found = 1;
-				debug(LOG_INFO, "[%s] conv [%u] SO_ORIGINAL_DST target [%s]:[%u]",
-				      tunnel->name, conv, thost, tport);
-			}
-		}
-
-		if (!found) {
+		int found = xkcp_resolve_redir_target(ebpf_fn, ebpf_ctx,
+						      tcp_proxy_so_orig_dst_cb, &fd,
+						      (uint16_t)tunnel->param.local_port,
+						      thost, sizeof(thost), &tport);
+		if (found == 1) {
+			debug(LOG_INFO, "[%s] conv [%u] eBPF session target [%s]:[%u]",
+			      tunnel->name, conv, thost, tport);
+		} else if (found == 2) {
+			debug(LOG_INFO, "[%s] conv [%u] SO_ORIGINAL_DST target [%s]:[%u]",
+			      tunnel->name, conv, thost, tport);
+		} else {
 			debug(LOG_WARNING, "[%s] conv [%u] failed to resolve transparent original destination",
 			      tunnel->name, conv);
 			if (tunnel->param.target_addr)
